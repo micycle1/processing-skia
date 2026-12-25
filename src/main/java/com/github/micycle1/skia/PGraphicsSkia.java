@@ -1,0 +1,1150 @@
+package com.github.micycle1.skia;
+
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.WeakHashMap;
+
+import io.github.humbleui.skija.Bitmap;
+import io.github.humbleui.skija.BlendMode;
+import io.github.humbleui.skija.Blender;
+import io.github.humbleui.skija.Canvas;
+import io.github.humbleui.skija.ColorAlphaType;
+import io.github.humbleui.skija.ColorFilter;
+import io.github.humbleui.skija.ColorSpace;
+import io.github.humbleui.skija.ColorType;
+import io.github.humbleui.skija.Data;
+import io.github.humbleui.skija.DirectContext;
+import io.github.humbleui.skija.Font;
+import io.github.humbleui.skija.FontEdging;
+import io.github.humbleui.skija.FontMgr;
+import io.github.humbleui.skija.FontStyle;
+import io.github.humbleui.skija.Image;
+import io.github.humbleui.skija.ImageInfo;
+import io.github.humbleui.skija.Matrix33;
+import io.github.humbleui.skija.Paint;
+import io.github.humbleui.skija.PaintMode;
+import io.github.humbleui.skija.PaintStrokeCap;
+import io.github.humbleui.skija.PaintStrokeJoin;
+import io.github.humbleui.skija.Path;
+import io.github.humbleui.skija.PathBuilder;
+import io.github.humbleui.skija.PathFillMode;
+import io.github.humbleui.skija.RuntimeEffect;
+import io.github.humbleui.skija.SamplingMode;
+import io.github.humbleui.skija.Shader;
+import io.github.humbleui.skija.Surface;
+import io.github.humbleui.skija.TextLine;
+import io.github.humbleui.skija.Typeface;
+import io.github.humbleui.types.RRect;
+import io.github.humbleui.types.Rect;
+import processing.core.PApplet;
+import processing.core.PFont;
+import processing.core.PGraphics;
+import processing.core.PImage;
+import processing.core.PMatrix;
+import processing.core.PMatrix2D;
+import processing.core.PMatrix3D;
+import processing.core.PShape;
+import processing.core.PSurface;
+
+/**
+ * A 2D renderer that draws with Skia. Behaviour follows Processing's default
+ * renderer, PGraphicsJava2D, parts of which it is adapted from.
+ */
+public class PGraphicsSkia extends PGraphics {
+
+	/** Length of the tiny line that stands in for a point, as in PGraphicsJava2D. */
+	private static final float POINT_LENGTH = 0.0001f;
+
+	/** Skia typefaces for fonts made with createFont(), shared by all Skia renderers. */
+	private static final Map<PFont, Typeface> TYPEFACES = Collections.synchronizedMap(new WeakHashMap<>());
+
+	private static Typeface defaultTypeface;
+
+	/** Blends as max(B - A, 0), which none of Skia's built-in modes do. */
+	private static Blender subtractBlender;
+
+	private Surface skSurface;
+	/** The GPU context that skSurface belongs to, or null if it is in main memory. */
+	private DirectContext gpuContext;
+	private Canvas canvas;
+	private boolean ownsSurface;
+	/** Canvas save depth to return to when the clip is removed. */
+	private int baseSaveCount;
+
+	private final Paint fillPaint = new Paint();
+	private final Paint strokePaint = new Paint().setMode(PaintMode.STROKE);
+	private final Paint imagePaint = new Paint();
+	/** Overwrites pixels, whatever the current style. */
+	private final Paint copyPaint = new Paint().setBlendMode(BlendMode.SRC);
+	private boolean hasFillShader, hasStrokeShader;
+	private int filteredTint;
+	private boolean hasTintFilter;
+
+	private final PMatrix2D matrix = new PMatrix2D();
+	private final PMatrix2D[] matrixStack = new PMatrix2D[MATRIX_STACK_DEPTH];
+	private int matrixStackDepth;
+	private boolean matrixChanged;
+	private boolean strokeShifted;
+
+	private PathBuilder path;
+	private PathBuilder auxPath;
+	private boolean openContour, breakShape;
+	private float[] curveCoordX, curveCoordY, curveDrawX, curveDrawY;
+
+	private Font font;
+	private Typeface fontTypeface;
+
+	/** What was last read from the surface, kept so that loops over get() are fast. */
+	private int[] readback;
+	private boolean readbackValid;
+
+	private record TextKey(Typeface typeface, float size, boolean smooth, String text) {
+	}
+
+	/** Recently drawn or measured text, since shaping it is slow. */
+	private final Map<TextKey, TextLine> textLines = new LinkedHashMap<>(64, 0.75f, true) {
+		@Override
+		protected boolean removeEldestEntry(Map.Entry<TextKey, TextLine> eldest) {
+			if (size() > 1000) {
+				eldest.getValue().close();
+				return true;
+			}
+			return false;
+		}
+	};
+
+	// FRAME
+
+	@Override
+	public PSurface createSurface() {
+		return surface = new PSurfaceSkia(this);
+	}
+
+	@Override
+	public void setSize(int w, int h) {
+		// JOGL reports the initial size again after the first frame. Reapplying the
+		// settings then would repaint the background over what has been drawn.
+		if (w != width || h != height) {
+			super.setSize(w, h);
+		}
+	}
+
+	/** Returns the Skia canvas, set up with the sketch's current transformation. */
+	@Override
+	public Object getNative() {
+		return canvas == null ? null : canvas();
+	}
+
+	@Override
+	public void beginDraw() {
+		Surface current = acquireSurface();
+		if (current != skSurface) {
+			skSurface = current;
+			canvas = skSurface.getCanvas();
+			canvas.save();
+			baseSaveCount = canvas.getSaveCount();
+		}
+		readbackValid = false;
+		boolean antialias = smooth != 0;
+		fillPaint.setAntiAlias(antialias);
+		strokePaint.setAntiAlias(antialias);
+
+		checkSettings();
+		resetMatrix();
+		vertexCount = 0;
+	}
+
+	private Surface acquireSurface() {
+		if (primaryGraphics && surface instanceof PSurfaceSkia) {
+			ownsSurface = false;
+			gpuContext = ((PSurfaceSkia) surface).getContext();
+			return ((PSurfaceSkia) surface).acquireTarget(pixelWidth, pixelHeight);
+		}
+		if (skSurface != null && skSurface.getWidth() == pixelWidth && skSurface.getHeight() == pixelHeight) {
+			return skSurface;
+		}
+		if (skSurface != null) {
+			skSurface.close();
+		}
+		ownsSurface = true;
+		ImageInfo info = new ImageInfo(pixelWidth, pixelHeight, ColorType.RGBA_8888, ColorAlphaType.PREMUL, ColorSpace.getSRGB());
+		PSurface main = parent == null ? null : parent.getSurface();
+		if (main instanceof PSurfaceSkia && ((PSurfaceSkia) main).isRenderThread()) {
+			gpuContext = ((PSurfaceSkia) main).getContext();
+			return ((PSurfaceSkia) main).makeOffscreen(this, info);
+		}
+		gpuContext = null;
+		return Surface.makeRaster(info);
+	}
+
+	@Override
+	public void endDraw() {
+		if (!primaryGraphics) {
+			setModified();
+		}
+	}
+
+	@Override
+	public void dispose() {
+		if (ownsSurface && skSurface != null) {
+			skSurface.close();
+			skSurface = null;
+			canvas = null;
+		}
+		super.dispose();
+	}
+
+	/** The canvas, with the current transformation applied. */
+	private Canvas canvas() {
+		return canvas(false);
+	}
+
+	/**
+	 * The canvas, set up for filling or stroking. Strokes are moved by half a pixel so
+	 * that a 1 pixel line at whole coordinates covers one row of pixels instead of
+	 * half covering two. The default renderer does the same, and also has
+	 * ENABLE_STROKE_PURE to prevent it.
+	 */
+	private Canvas canvas(boolean forStroke) {
+		readbackValid = false;
+		boolean shift = forStroke && smooth != 0 && !hints[ENABLE_STROKE_PURE];
+		if (matrixChanged || shift != strokeShifted) {
+			float d = pixelDensity, offset = shift ? 0.5f : 0;
+			canvas.setMatrix(new Matrix33(d * matrix.m00, d * matrix.m01, d * matrix.m02 + offset, d * matrix.m10, d * matrix.m11,
+					d * matrix.m12 + offset, 0, 0, 1));
+			matrixChanged = false;
+			strokeShifted = shift;
+		}
+		return canvas;
+	}
+
+	// STYLE
+
+	@Override
+	protected void fillFromCalc() {
+		super.fillFromCalc();
+		fillPaint.setColor(fillColor);
+		setFillShader(null);
+	}
+
+	@Override
+	public void noFill() {
+		super.noFill();
+		setFillShader(null);
+	}
+
+	@Override
+	public void noStroke() {
+		super.noStroke();
+		setStrokeShader(null);
+	}
+
+	/** Fills with a shader until the fill is next changed. */
+	void setFillShader(Shader shader) {
+		if (shader != null || hasFillShader) {
+			fillPaint.setShader(shader);
+			fillPaint.setColor(shader == null ? fillColor : 0xFF000000);
+			hasFillShader = shader != null;
+		}
+	}
+
+	/** Strokes with a shader until the stroke is next changed. */
+	void setStrokeShader(Shader shader) {
+		if (shader != null || hasStrokeShader) {
+			strokePaint.setShader(shader);
+			strokePaint.setColor(shader == null ? strokeColor : 0xFF000000);
+			hasStrokeShader = shader != null;
+		}
+	}
+
+	@Override
+	protected void strokeFromCalc() {
+		super.strokeFromCalc();
+		strokePaint.setColor(strokeColor);
+		setStrokeShader(null);
+	}
+
+	@Override
+	public void strokeWeight(float weight) {
+		super.strokeWeight(weight);
+		strokePaint.setStrokeWidth(weight);
+	}
+
+	@Override
+	public void strokeCap(int cap) {
+		super.strokeCap(cap);
+		strokePaint.setStrokeCap(
+				cap == ROUND ? PaintStrokeCap.ROUND : cap == PROJECT ? PaintStrokeCap.SQUARE : PaintStrokeCap.BUTT);
+	}
+
+	@Override
+	public void strokeJoin(int join) {
+		super.strokeJoin(join);
+		strokePaint.setStrokeJoin(
+				join == ROUND ? PaintStrokeJoin.ROUND : join == MITER ? PaintStrokeJoin.MITER : PaintStrokeJoin.BEVEL);
+		strokePaint.setStrokeMiter(10); // the java.awt.BasicStroke default
+	}
+
+	@Override
+	protected void blendModeImpl() {
+		BlendMode mode;
+		switch (blendMode) {
+			case BLEND : mode = BlendMode.SRC_OVER; break;
+			case ADD : mode = BlendMode.PLUS; break;
+			case DARKEST : mode = BlendMode.DARKEN; break;
+			case LIGHTEST : mode = BlendMode.LIGHTEN; break;
+			case DIFFERENCE : mode = BlendMode.DIFFERENCE; break;
+			case EXCLUSION : mode = BlendMode.EXCLUSION; break;
+			case MULTIPLY : mode = BlendMode.MULTIPLY; break;
+			case SCREEN : mode = BlendMode.SCREEN; break;
+			case SUBTRACT :
+				fillPaint.setBlender(subtractBlender());
+				strokePaint.setBlender(subtractBlender());
+				imagePaint.setBlender(subtractBlender());
+				return;
+			case REPLACE : mode = BlendMode.SRC; break;
+			default :
+				showMissingWarning("blendMode");
+				return;
+		}
+		fillPaint.setBlendMode(mode);
+		strokePaint.setBlendMode(mode);
+		imagePaint.setBlendMode(mode);
+	}
+
+	private static synchronized Blender subtractBlender() {
+		if (subtractBlender == null) {
+			try (RuntimeEffect effect = RuntimeEffect.makeForBlender(
+					"half4 main(half4 a, half4 b) { return half4(max(b.rgb - a.rgb, 0), min(a.a + b.a, 1)); }")) {
+				subtractBlender = effect.makeBlender(null);
+			}
+		}
+		return subtractBlender;
+	}
+
+	@Override
+	protected void backgroundImpl() {
+		readbackValid = false;
+		// clear() respects the clip but ignores the transformation and blend mode,
+		// which is also how the default renderer behaves.
+		canvas.clear(backgroundAlpha ? backgroundColor : backgroundColor | 0xFF000000);
+	}
+
+	// CLIP
+
+	@Override
+	protected void clipImpl(float x1, float y1, float x2, float y2) {
+		noClip();
+		canvas().clipRect(Rect.makeLTRB(x1, y1, x2, y2));
+	}
+
+	@Override
+	public void noClip() {
+		canvas.restoreToCount(baseSaveCount);
+		canvas.save();
+		matrixChanged = true; // restoring also reverts the canvas transformation
+	}
+
+	// PRIMITIVES
+
+	@Override
+	public void point(float x, float y) {
+		line(x, y, x + POINT_LENGTH, y + POINT_LENGTH);
+	}
+
+	@Override
+	public void line(float x1, float y1, float x2, float y2) {
+		if (stroke) {
+			canvas(true).drawLine(x1, y1, x2, y2, strokePaint);
+		}
+	}
+
+	@Override
+	public void triangle(float x1, float y1, float x2, float y2, float x3, float y3) {
+		drawPolygon(x1, y1, x2, y2, x3, y3);
+	}
+
+	@Override
+	public void quad(float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4) {
+		drawPolygon(x1, y1, x2, y2, x3, y3, x4, y4);
+	}
+
+	private void drawPolygon(float... coords) {
+		try (PathBuilder builder = new PathBuilder()) {
+			builder.moveTo(coords[0], coords[1]);
+			for (int i = 2; i < coords.length; i += 2) {
+				builder.lineTo(coords[i], coords[i + 1]);
+			}
+			drawPath(builder.closePath());
+		}
+	}
+
+	private void drawPath(PathBuilder builder) {
+		try (Path p = builder.detach()) {
+			if (fill) {
+				canvas().drawPath(p, fillPaint);
+			}
+			if (stroke) {
+				canvas(true).drawPath(p, strokePaint);
+			}
+		}
+	}
+
+	@Override
+	protected void rectImpl(float x1, float y1, float x2, float y2) {
+		Rect r = orderedRect(x1, y1, x2, y2);
+		if (fill) {
+			canvas().drawRect(r, fillPaint);
+		}
+		if (stroke) {
+			canvas(true).drawRect(r, strokePaint);
+		}
+	}
+
+	@Override
+	protected void rectImpl(float x1, float y1, float x2, float y2, float tl, float tr, float br, float bl) {
+		RRect r = RRect.makeComplexLTRB(x1, y1, x2, y2, new float[] { tl, tr, br, bl });
+		if (fill) {
+			canvas().drawRRect(r, fillPaint);
+		}
+		if (stroke) {
+			canvas(true).drawRRect(r, strokePaint);
+		}
+	}
+
+	@Override
+	protected void ellipseImpl(float x, float y, float w, float h) {
+		Rect r = orderedRect(x, y, x + w, y + h);
+		if (fill) {
+			canvas().drawOval(r, fillPaint);
+		}
+		if (stroke) {
+			canvas(true).drawOval(r, strokePaint);
+		}
+	}
+
+	@Override
+	protected void arcImpl(float x, float y, float w, float h, float start, float stop, int mode) {
+		float from = start * RAD_TO_DEG;
+		float sweep = (stop - start) * RAD_TO_DEG;
+		// By default, arcs are filled as a pie but only stroked along the curve.
+		if (fill) {
+			drawArc(x, y, w, h, from, sweep, mode == 0 ? PIE : mode, fillPaint);
+		}
+		if (stroke) {
+			drawArc(x, y, w, h, from, sweep, mode == 0 ? OPEN : mode, strokePaint);
+		}
+	}
+
+	private void drawArc(float x, float y, float w, float h, float from, float sweep, int mode, Paint paint) {
+		if (mode == CHORD) {
+			try (PathBuilder builder = new PathBuilder().addArc(Rect.makeXYWH(x, y, w, h), from, sweep).closePath();
+					Path p = builder.detach()) {
+				canvas(paint == strokePaint).drawPath(p, paint);
+			}
+		} else {
+			canvas(paint == strokePaint).drawArc(x, y, x + w, y + h, from, sweep, mode == PIE, paint);
+		}
+	}
+
+	private static Rect orderedRect(float x1, float y1, float x2, float y2) {
+		return Rect.makeLTRB(Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2));
+	}
+
+	// SHAPES
+
+	@Override
+	protected PShape createShapeFamily(int type) {
+		return new PShape(this, type);
+	}
+
+	@Override
+	protected PShape createShapePrimitive(int kind, float... p) {
+		return new PShape(this, kind, p);
+	}
+
+	@Override
+	public PShape loadShape(String filename, String options) {
+		String extension = PApplet.getExtension(filename);
+		if (extension.equals("svg") || extension.equals("svgz")) {
+			return new PShapeSkia(parent.loadXML(filename));
+		}
+		showWarning("Unsupported format: " + filename);
+		return null;
+	}
+
+	@Override
+	public void beginShape(int kind) {
+		shape = kind;
+		vertexCount = 0;
+		curveVertexCount = 0;
+		path = null;
+		auxPath = null;
+		breakShape = false;
+	}
+
+	@Override
+	public void texture(PImage image) {
+		showMethodWarning("texture");
+	}
+
+	@Override
+	public void vertex(float x, float y) {
+		curveVertexCount = 0;
+		if (shape == POLYGON) {
+			vertexCount++;
+			if (path == null || breakShape) {
+				moveTo(x, y);
+				breakShape = false;
+			} else {
+				path.lineTo(x, y);
+			}
+			return;
+		}
+
+		if (vertexCount == vertices.length) {
+			float[][] temp = new float[vertexCount << 1][VERTEX_FIELD_COUNT];
+			System.arraycopy(vertices, 0, temp, 0, vertexCount);
+			vertices = temp;
+		}
+		vertices[vertexCount][X] = x;
+		vertices[vertexCount][Y] = y;
+		vertexCount++;
+
+		switch (shape) {
+			case POINTS :
+				point(x, y);
+				break;
+			case LINES :
+				if (vertexCount % 2 == 0) {
+					line(vx(2), vy(2), x, y);
+				}
+				break;
+			case TRIANGLES :
+				if (vertexCount % 3 == 0) {
+					triangle(vx(3), vy(3), vx(2), vy(2), x, y);
+				}
+				break;
+			case TRIANGLE_STRIP :
+				if (vertexCount >= 3) {
+					triangle(vx(2), vy(2), x, y, vx(3), vy(3));
+				}
+				break;
+			case TRIANGLE_FAN :
+				if (vertexCount >= 3) {
+					triangle(vertices[0][X], vertices[0][Y], vx(2), vy(2), x, y);
+				}
+				break;
+			case QUAD :
+			case QUADS :
+				if (vertexCount % 4 == 0) {
+					quad(vx(4), vy(4), vx(3), vy(3), vx(2), vy(2), x, y);
+				}
+				break;
+			case QUAD_STRIP :
+				if (vertexCount >= 4 && vertexCount % 2 == 0) {
+					quad(vx(4), vy(4), vx(2), vy(2), x, y, vx(3), vy(3));
+				}
+				break;
+			default :
+				break;
+		}
+	}
+
+	/** X coordinate of the nth most recent vertex. */
+	private float vx(int n) {
+		return vertices[vertexCount - n][X];
+	}
+
+	/** Y coordinate of the nth most recent vertex. */
+	private float vy(int n) {
+		return vertices[vertexCount - n][Y];
+	}
+
+	private void moveTo(float x, float y) {
+		if (path == null) {
+			// java.awt.geom.GeneralPath, used by the default renderer, also winds non-zero
+			path = new PathBuilder(PathFillMode.WINDING);
+		}
+		path.moveTo(x, y);
+	}
+
+
+	@Override
+	public void vertex(float x, float y, float z) {
+		showDepthWarningXYZ("vertex");
+	}
+
+	@Override
+	public void vertex(float[] v) {
+		vertex(v[X], v[Y]);
+	}
+
+	@Override
+	public void vertex(float x, float y, float u, float v) {
+		showVariationWarning("vertex(x, y, u, v)");
+	}
+
+	@Override
+	public void vertex(float x, float y, float z, float u, float v) {
+		showDepthWarningXYZ("vertex");
+	}
+
+	@Override
+	public void beginContour() {
+		if (openContour) {
+			showWarning("Already called beginContour()");
+			return;
+		}
+		// Contours build up on a second path so that the main one can still be closed.
+		PathBuilder contours = auxPath;
+		auxPath = path;
+		path = contours;
+		breakShape = contours != null;
+		openContour = true;
+	}
+
+	@Override
+	public void endContour() {
+		if (!openContour) {
+			showWarning("Need to call beginContour() first");
+			return;
+		}
+		if (path != null) {
+			path.closePath();
+		}
+		PathBuilder contours = path;
+		path = auxPath;
+		auxPath = contours;
+		openContour = false;
+	}
+
+	@Override
+	public void endShape(int mode) {
+		if (openContour) {
+			endContour();
+			showWarning("Missing endContour() before endShape()");
+		}
+		if (path != null && shape == POLYGON) {
+			if (mode == CLOSE) {
+				path.closePath();
+			}
+			if (auxPath != null) {
+				try (Path contours = auxPath.detach()) {
+					path.addPath(contours);
+				}
+			}
+			drawPath(path);
+		}
+		if (path != null) {
+			path.close();
+			path = null;
+		}
+		if (auxPath != null) {
+			auxPath.close();
+			auxPath = null;
+		}
+		shape = 0;
+	}
+
+	@Override
+	public void bezierVertex(float x1, float y1, float x2, float y2, float x3, float y3) {
+		bezierVertexCheck();
+		path.cubicTo(x1, y1, x2, y2, x3, y3);
+	}
+
+	@Override
+	public void bezierVertex(float x2, float y2, float z2, float x3, float y3, float z3, float x4, float y4, float z4) {
+		showDepthWarningXYZ("bezierVertex");
+	}
+
+	@Override
+	public void quadraticVertex(float cx, float cy, float x, float y) {
+		bezierVertexCheck();
+		path.quadTo(cx, cy, x, y);
+	}
+
+	@Override
+	public void quadraticVertex(float x2, float y2, float z2, float x4, float y4, float z4) {
+		showDepthWarningXYZ("quadVertex");
+	}
+
+	@Override
+	protected void curveVertexCheck() {
+		super.curveVertexCheck();
+		if (curveCoordX == null) {
+			curveCoordX = new float[4];
+			curveCoordY = new float[4];
+			curveDrawX = new float[4];
+			curveDrawY = new float[4];
+		}
+	}
+
+	@Override
+	protected void curveVertexSegment(float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4) {
+		curveCoordX[0] = x1;
+		curveCoordX[1] = x2;
+		curveCoordX[2] = x3;
+		curveCoordX[3] = x4;
+		curveCoordY[0] = y1;
+		curveCoordY[1] = y2;
+		curveCoordY[2] = y3;
+		curveCoordY[3] = y4;
+		curveToBezierMatrix.mult(curveCoordX, curveDrawX);
+		curveToBezierMatrix.mult(curveCoordY, curveDrawY);
+		if (path == null || breakShape) {
+			moveTo(curveDrawX[0], curveDrawY[0]);
+			breakShape = false;
+		}
+		path.cubicTo(curveDrawX[1], curveDrawY[1], curveDrawX[2], curveDrawY[2], curveDrawX[3], curveDrawY[3]);
+	}
+
+	@Override
+	public void curveVertex(float x, float y, float z) {
+		showDepthWarningXYZ("curveVertex");
+	}
+
+	// IMAGES
+
+	@Override
+	protected void imageImpl(PImage img, float x1, float y1, float x2, float y2, int u1, int v1, int u2, int v2) {
+		if (img.width <= 0 || img.height <= 0) {
+			return;
+		}
+		updateTintFilter();
+		int d = img.pixelDensity;
+		drawImage(img, Rect.makeLTRB(u1 * d, v1 * d, u2 * d, v2 * d), Rect.makeLTRB(x1, y1, x2, y2), imagePaint);
+	}
+
+	private void drawImage(PImage img, Rect source, Rect dest, Paint paint) {
+		SamplingMode sampling = smooth == 0 ? SamplingMode.DEFAULT : SamplingMode.LINEAR;
+		if (img instanceof PGraphicsSkia) {
+			PGraphicsSkia pg = (PGraphicsSkia) img;
+			if (pg.skSurface == null) {
+				return; // not drawn to yet
+			}
+			// Drawing directly from another surface avoids reading it back, but isn't
+			// possible if it belongs to a different GPU context (another window)
+			if (pg.gpuContext == null || pg.gpuContext == gpuContext) {
+				try (Image snapshot = pg.skSurface.makeImageSnapshot()) {
+					canvas().drawImageRect(snapshot, source, dest, sampling, paint, true);
+				}
+				return;
+			}
+		}
+		canvas().drawImageRect(toSkia(img), source, dest, sampling, paint, true);
+	}
+
+	@Override
+	public void copy(int sx, int sy, int sw, int sh, int dx, int dy, int dw, int dh) {
+		copy(this, sx, sy, sw, sh, dx, dy, dw, dh);
+	}
+
+	@Override
+	public void copy(PImage src, int sx, int sy, int sw, int sh, int dx, int dy, int dw, int dh) {
+		int d = src.pixelDensity;
+		try (Paint plain = new Paint()) {
+			drawImage(src, Rect.makeXYWH(sx * d, sy * d, sw * d, sh * d), Rect.makeXYWH(dx, dy, dw, dh), plain);
+		}
+	}
+
+	@Override
+	public void mask(int[] alpha) {
+		if (primaryGraphics) {
+			showWarning("mask() cannot be used on the main drawing surface");
+		} else {
+			super.mask(alpha);
+		}
+	}
+
+	@Override
+	public void mask(PImage alpha) {
+		if (primaryGraphics) {
+			showWarning("mask() cannot be used on the main drawing surface");
+		} else {
+			super.mask(alpha);
+		}
+	}
+
+	private void updateTintFilter() {
+		if (tint != hasTintFilter || (tint && tintColor != filteredTint)) {
+			if (tint) {
+				try (ColorFilter filter = ColorFilter.makeBlend(tintColor, BlendMode.MODULATE)) {
+					imagePaint.setColorFilter(filter);
+				}
+			} else {
+				imagePaint.setColorFilter(null);
+			}
+			hasTintFilter = tint;
+			filteredTint = tintColor;
+		}
+	}
+
+	/**
+	 * Returns a Skia copy of the image, cached until its pixels change. The copy is
+	 * held in main memory: Skia uploads it as needed, and it can be garbage
+	 * collected on any thread.
+	 */
+	private Image toSkia(PImage img) {
+		Object cached = getCache(img);
+		if (cached instanceof Image && !img.isModified() && !(img instanceof PGraphics)) {
+			Image image = (Image) cached;
+			if (image.getWidth() == img.pixelWidth && image.getHeight() == img.pixelHeight) {
+				return image;
+			}
+		}
+		if (img.pixels == null || img instanceof PGraphics) {
+			img.loadPixels();
+		}
+		int[] source = img.pixels;
+		if (img.format == ALPHA) {
+			source = source.clone();
+			for (int i = 0; i < source.length; i++) {
+				source[i] = source[i] << 24 | 0xFFFFFF;
+			}
+		} else if (img.format == RGB) {
+			source = opaque(source);
+		}
+		ColorAlphaType alpha = img.format == RGB ? ColorAlphaType.OPAQUE : ColorAlphaType.UNPREMUL;
+		Image image = Image.makeRasterFromBytes(argbInfo(img.pixelWidth, img.pixelHeight, alpha), toBytes(source),
+				img.pixelWidth * 4L);
+		setCache(img, image);
+		img.setModified(false);
+		return image;
+	}
+
+	// PIXELS
+
+	/** Layout of Processing's ARGB ints when stored little-endian. */
+	private static ImageInfo argbInfo(int width, int height, ColorAlphaType alpha) {
+		return new ImageInfo(width, height, ColorType.BGRA_8888, alpha, ColorSpace.getSRGB());
+	}
+
+	/** RGB images may have anything in their alpha bits, but Skia needs them set. */
+	private static int[] opaque(int[] rgb) {
+		int[] result = new int[rgb.length];
+		for (int i = 0; i < rgb.length; i++) {
+			result[i] = rgb[i] | 0xFF000000;
+		}
+		return result;
+	}
+
+	private static byte[] toBytes(int[] argb) {
+		byte[] bytes = new byte[argb.length * 4];
+		ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer().put(argb);
+		return bytes;
+	}
+
+	@Override
+	public void loadPixels() {
+		if (pixels == null || pixels.length != pixelWidth * pixelHeight) {
+			pixels = new int[pixelWidth * pixelHeight];
+		}
+		if (skSurface != null) {
+			System.arraycopy(readback(), 0, pixels, 0, pixels.length);
+		}
+	}
+
+	/** Current contents of the surface, which callers must not modify. */
+	private int[] readback() {
+		int w = skSurface.getWidth(), h = skSurface.getHeight();
+		if (!readbackValid || readback.length != w * h) {
+			if (readback == null || readback.length != w * h) {
+				readback = new int[w * h];
+			}
+			try (Bitmap bitmap = new Bitmap()) {
+				bitmap.allocPixels(argbInfo(w, h, ColorAlphaType.UNPREMUL));
+				skSurface.readPixels(bitmap, 0, 0);
+				ByteBuffer.wrap(bitmap.readPixels()).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer().get(readback);
+			}
+			readbackValid = true;
+		}
+		return readback;
+	}
+
+	/** Overwrites part of the surface, ignoring the clip, transformation and blend mode. */
+	private void writePixels(int[] argb, int w, int h, int x, int y) {
+		readbackValid = false;
+		try (Bitmap bitmap = new Bitmap()) {
+			bitmap.installPixels(argbInfo(w, h, ColorAlphaType.UNPREMUL), toBytes(argb), w * 4L);
+			skSurface.writePixels(bitmap, x, y);
+		}
+	}
+
+	@Override
+	public void updatePixels(int x, int y, int w, int h) {
+		if (pixels != null && skSurface != null) {
+			writePixels(pixels, pixelWidth, pixelHeight, 0, 0);
+		}
+		modified = true;
+	}
+
+	@Override
+	public int get(int x, int y) {
+		if (x < 0 || y < 0 || x >= pixelWidth || y >= pixelHeight || skSurface == null) {
+			return 0;
+		}
+		return readback()[y * pixelWidth + x];
+	}
+
+	@Override
+	protected void getImpl(int sourceX, int sourceY, int sourceWidth, int sourceHeight, PImage target, int targetX, int targetY) {
+		if (skSurface == null) {
+			return;
+		}
+		int[] source = readback();
+		for (int row = 0; row < sourceHeight; row++) {
+			System.arraycopy(source, (sourceY + row) * pixelWidth + sourceX, target.pixels,
+					(targetY + row) * target.pixelWidth + targetX, sourceWidth);
+		}
+	}
+
+	@Override
+	public void set(int x, int y, int argb) {
+		if (x < 0 || y < 0 || x >= pixelWidth || y >= pixelHeight) {
+			return;
+		}
+		// Drawn as a rectangle because, unlike pixel writes, Skia can batch those
+		readbackValid = false;
+		canvas.resetMatrix();
+		matrixChanged = true;
+		copyPaint.setColor(argb);
+		canvas.drawRect(Rect.makeXYWH(x, y, 1, 1), copyPaint);
+	}
+
+	@Override
+	protected void setImpl(PImage source, int sourceX, int sourceY, int sourceWidth, int sourceHeight, int targetX, int targetY) {
+		if (source instanceof PGraphics) {
+			source.loadPixels();
+		}
+		int[] region = source.pixels;
+		if (sourceWidth != source.pixelWidth || sourceHeight != source.pixelHeight) {
+			region = new int[sourceWidth * sourceHeight];
+			for (int row = 0; row < sourceHeight; row++) {
+				System.arraycopy(source.pixels, (sourceY + row) * source.pixelWidth + sourceX, region, row * sourceWidth, sourceWidth);
+			}
+		}
+		writePixels(source.format == RGB ? opaque(region) : region, sourceWidth, sourceHeight, targetX, targetY);
+	}
+
+	// TEXT
+
+	/** The font Processing uses when a sketch doesn't choose one. */
+	static synchronized Typeface defaultTypeface() {
+		if (defaultTypeface == null) {
+			try (InputStream input = PApplet.class.getResourceAsStream("/font/ProcessingSansPro-Regular.ttf")) {
+				defaultTypeface = input == null ? null : load(input.readAllBytes());
+			} catch (java.io.IOException e) {
+				showWarning("Could not read the default font: " + e.getMessage());
+			}
+		}
+		return defaultTypeface;
+	}
+
+	@Override
+	protected PFont createDefaultFont(float size) {
+		PFont created = super.createDefaultFont(size);
+		if (defaultTypeface() != null) {
+			TYPEFACES.put(created, defaultTypeface());
+		}
+		return created;
+	}
+
+	@Override
+	protected PFont createFont(String name, float size, boolean smooth, char[] charset) {
+		PFont created = super.createFont(name, size, smooth, charset);
+		String lower = name.toLowerCase();
+		if (created != null && (lower.endsWith(".ttf") || lower.endsWith(".otf"))) {
+			Typeface typeface = load(parent.loadBytes(name));
+			if (typeface != null) {
+				TYPEFACES.put(created, typeface);
+			}
+		}
+		return created;
+	}
+
+	private static Typeface load(byte[] file) {
+		try (Data data = Data.makeFromBytes(file)) {
+			return FontMgr.getDefault().makeFromData(data);
+		}
+	}
+
+	/** Finds the Skia equivalent of a font, or null if it only has bitmap glyphs. */
+	private static Typeface typefaceFor(PFont pfont) {
+		Typeface typeface = TYPEFACES.get(pfont);
+		if (typeface == null && pfont.getNative() instanceof java.awt.Font) {
+			java.awt.Font awt = (java.awt.Font) pfont.getNative();
+			String face = awt.getFontName().toLowerCase();
+			FontStyle style = face.contains("bold") ? (face.contains("italic") ? FontStyle.BOLD_ITALIC : FontStyle.BOLD)
+					: face.contains("italic") ? FontStyle.ITALIC : FontStyle.NORMAL;
+			typeface = FontMgr.getDefault().matchFamilyStyle(awt.getFamily(), style);
+			if (typeface != null) {
+				TYPEFACES.put(pfont, typeface);
+			}
+		}
+		return typeface;
+	}
+
+	@Override
+	protected boolean textModeCheck(int mode) {
+		return mode == MODEL;
+	}
+
+	@Override
+	protected void handleTextSize(float size) {
+		Typeface typeface = fontTypeface = typefaceFor(textFont);
+		if (font != null) {
+			font.close();
+			font = null;
+		}
+		if (typeface != null) {
+			font = new Font(typeface, size).setSubpixel(true)
+					.setEdging(textFont.isSmooth() ? FontEdging.ANTI_ALIAS : FontEdging.ALIAS);
+		}
+		super.handleTextSize(size);
+	}
+
+	@Override
+	protected float textWidthImpl(char[] buffer, int start, int stop) {
+		if (textFont == null) {
+			defaultFontOrDeath("textWidth");
+		}
+		if (font == null) {
+			return super.textWidthImpl(buffer, start, stop);
+		}
+		return start == stop ? 0 : textLine(buffer, start, stop).getWidth();
+	}
+
+	@Override
+	protected void textLineImpl(char[] buffer, int start, int stop, float x, float y) {
+		if (font == null) {
+			super.textLineImpl(buffer, start, stop, x, y);
+		} else if (start != stop) {
+			canvas().drawTextLine(textLine(buffer, start, stop), x, y, fillPaint);
+		}
+	}
+
+	/** Shapes text, with kerning and substitutes for characters missing from the font. */
+	private TextLine textLine(char[] buffer, int start, int stop) {
+		String text = new String(buffer, start, stop - start);
+		return textLines.computeIfAbsent(new TextKey(fontTypeface, textSize, textFont.isSmooth(), text),
+				key -> TextLine.make(text, font));
+	}
+
+	// TRANSFORMATIONS
+
+	@Override
+	public void pushMatrix() {
+		if (matrixStackDepth == matrixStack.length) {
+			throw new RuntimeException(ERROR_PUSHMATRIX_OVERFLOW);
+		}
+		if (matrixStack[matrixStackDepth] == null) {
+			matrixStack[matrixStackDepth] = new PMatrix2D();
+		}
+		matrixStack[matrixStackDepth++].set(matrix);
+	}
+
+	@Override
+	public void popMatrix() {
+		if (matrixStackDepth == 0) {
+			throw new RuntimeException(ERROR_PUSHMATRIX_UNDERFLOW);
+		}
+		matrix.set(matrixStack[--matrixStackDepth]);
+		matrixChanged = true;
+	}
+
+	@Override
+	public void translate(float tx, float ty) {
+		matrix.translate(tx, ty);
+		matrixChanged = true;
+	}
+
+	@Override
+	public void rotate(float angle) {
+		matrix.rotate(angle);
+		matrixChanged = true;
+	}
+
+	@Override
+	public void scale(float s) {
+		scale(s, s);
+	}
+
+	@Override
+	public void scale(float sx, float sy) {
+		matrix.scale(sx, sy);
+		matrixChanged = true;
+	}
+
+	@Override
+	public void shearX(float angle) {
+		applyMatrix(1, (float) Math.tan(angle), 0, 0, 1, 0);
+	}
+
+	@Override
+	public void shearY(float angle) {
+		applyMatrix(1, 0, 0, (float) Math.tan(angle), 1, 0);
+	}
+
+	@Override
+	public void resetMatrix() {
+		matrix.reset();
+		matrixChanged = true;
+	}
+
+	@Override
+	public void applyMatrix(float n00, float n01, float n02, float n10, float n11, float n12) {
+		matrix.apply(n00, n01, n02, n10, n11, n12);
+		matrixChanged = true;
+	}
+
+	@Override
+	public PMatrix getMatrix() {
+		return matrix.get();
+	}
+
+	@Override
+	public PMatrix2D getMatrix(PMatrix2D target) {
+		if (target == null) {
+			target = new PMatrix2D();
+		}
+		target.set(matrix);
+		return target;
+	}
+
+	@Override
+	public PMatrix3D getMatrix(PMatrix3D target) {
+		showVariationWarning("getMatrix");
+		return target;
+	}
+
+	@Override
+	public void setMatrix(PMatrix2D source) {
+		matrix.set(source);
+		matrixChanged = true;
+	}
+
+	@Override
+	public void setMatrix(PMatrix3D source) {
+		showVariationWarning("setMatrix");
+	}
+
+	@Override
+	public void printMatrix() {
+		matrix.print();
+	}
+
+	@Override
+	public float screenX(float x, float y) {
+		return matrix.multX(x, y);
+	}
+
+	@Override
+	public float screenY(float x, float y) {
+		return matrix.multY(x, y);
+	}
+}

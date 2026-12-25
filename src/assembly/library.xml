@@ -1,0 +1,34 @@
+<!-- The folder layout that Processing expects of a library: skia/library/skia.jar -->
+<assembly xmlns="http://maven.apache.org/ASSEMBLY/2.2.0"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://maven.apache.org/ASSEMBLY/2.2.0 https://maven.apache.org/xsd/assembly-2.2.0.xsd">
+	<id>library</id>
+	<formats>
+		<format>zip</format>
+	</formats>
+	<baseDirectory>skia</baseDirectory>
+	<files>
+		<file>
+			<source>library.properties</source>
+		</file>
+		<file>
+			<source>README.md</source>
+		</file>
+		<file>
+			<source>${project.build.directory}/${project.build.finalName}.jar</source>
+			<outputDirectory>library</outputDirectory>
+			<destName>skia.jar</destName>
+		</file>
+	</files>
+	<fileSets>
+		<fileSet>
+			<directory>examples</directory>
+		</fileSet>
+	</fileSets>
+	<dependencySets>
+		<dependencySet>
+			<outputDirectory>library</outputDirectory>
+			<useProjectArtifact>false</useProjectArtifact>
+		</dependencySet>
+	</dependencySets>
+</assembly>
