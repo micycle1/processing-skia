@@ -1,4 +1,4 @@
-package micycle.processingSkia;
+package com.github.micycle1.skia;
 
 import io.github.humbleui.skija.FilterTileMode;
 import io.github.humbleui.skija.GradientStyle;

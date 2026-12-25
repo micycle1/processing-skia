@@ -1,6 +1,6 @@
-package micycle.processingSkia;
+package com.github.micycle1.skia;
 
-import static micycle.processingSkia.Skia.SKIA;
+import static com.github.micycle1.skia.Skia.SKIA;
 
 import java.awt.Rectangle;
 import java.awt.Robot;

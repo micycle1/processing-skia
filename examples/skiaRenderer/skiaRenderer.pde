@@ -1,4 +1,4 @@
-import static micycle.processingSkia.Skia.*;
+import static com.github.micycle1.skia.Skia.*;
 import io.github.humbleui.skija.*;
 
 // Everything here is ordinary Processing, apart from the glow, which uses Skia directly.

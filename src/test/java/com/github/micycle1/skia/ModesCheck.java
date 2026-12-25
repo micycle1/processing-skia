@@ -1,6 +1,6 @@
-package micycle.processingSkia;
+package com.github.micycle1.skia;
 
-import static micycle.processingSkia.Skia.SKIA;
+import static com.github.micycle1.skia.Skia.SKIA;
 
 import java.awt.GraphicsEnvironment;
 import java.awt.Rectangle;
@@ -12,21 +12,18 @@ import javax.imageio.ImageIO;
 
 import com.jogamp.newt.opengl.GLWindow;
 
-import io.github.humbleui.skija.Canvas;
-import io.github.humbleui.skija.Paint;
 import processing.core.PApplet;
 import processing.core.PGraphics;
 
 /**
  * Opens windows in each of Processing's modes and takes a screenshot of each. Run by
- * hand with an output folder and one of: fullscreen, present, windows, legacy.
+ * hand with an output folder and one of: fullscreen, present, windows.
  */
 public class ModesCheck extends PApplet {
 
 	static String out, mode;
 	static volatile int finished;
 	int id;
-	Canvas legacy;
 
 	public static void main(String[] args) {
 		out = args[0];
@@ -61,39 +58,31 @@ public class ModesCheck extends PApplet {
 		if (mode.equals("fullscreen")) {
 			fullScreen(SKIA);
 		} else {
-			size(400, 300, mode.equals("legacy") ? P2D : SKIA);
+			size(400, 300, SKIA);
 		}
 	}
 
 	@Override
 	public void setup() {
 		surface.setAlwaysOnTop(true);
-		if (mode.equals("legacy")) {
-			legacy = SkiaCanvas.getSkiaCanvas(this);
-		}
 	}
 
 	@Override
 	public void draw() {
-		if (legacy != null) {
-			background(255);
-			legacy.drawCircle(200, 150, 100, new Paint().setColor(0xFF4CA387));
-		} else {
-			background(id == 0 ? 250 : 200);
-			// A new offscreen surface each frame must be freed safely
-			PGraphics pg = createGraphics(300, 300, SKIA);
-			pg.beginDraw();
-			pg.background(0, 120, 255);
-			pg.fill(255);
-			pg.textSize(30);
-			pg.text(mode + " " + id, 20, 50);
-			pg.endDraw();
-			image(pg, 20, 20, 200, 200);
-			fill(255, 0, 0);
-			ellipse(width - 40, height - 40, 60, 60);
-			if (frameCount % 20 == 0) {
-				System.gc();
-			}
+		background(id == 0 ? 250 : 200);
+		// A new offscreen surface each frame must be freed safely
+		PGraphics pg = createGraphics(300, 300, SKIA);
+		pg.beginDraw();
+		pg.background(0, 120, 255);
+		pg.fill(255);
+		pg.textSize(30);
+		pg.text(mode + " " + id, 20, 50);
+		pg.endDraw();
+		image(pg, 20, 20, 200, 200);
+		fill(255, 0, 0);
+		ellipse(width - 40, height - 40, 60, 60);
+		if (frameCount % 20 == 0) {
+			System.gc();
 		}
 		if (frameCount == 100) {
 			screenshot();

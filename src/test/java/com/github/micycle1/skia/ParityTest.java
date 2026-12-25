@@ -1,4 +1,4 @@
-package micycle.processingSkia;
+package com.github.micycle1.skia;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
