@@ -4,17 +4,20 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.WeakHashMap;
 
 import io.github.humbleui.skija.Bitmap;
 import io.github.humbleui.skija.BlendMode;
+import io.github.humbleui.skija.Blender;
 import io.github.humbleui.skija.Canvas;
 import io.github.humbleui.skija.ColorAlphaType;
 import io.github.humbleui.skija.ColorFilter;
 import io.github.humbleui.skija.ColorSpace;
 import io.github.humbleui.skija.ColorType;
 import io.github.humbleui.skija.Data;
+import io.github.humbleui.skija.DirectContext;
 import io.github.humbleui.skija.Font;
 import io.github.humbleui.skija.FontEdging;
 import io.github.humbleui.skija.FontMgr;
@@ -29,8 +32,11 @@ import io.github.humbleui.skija.PaintStrokeJoin;
 import io.github.humbleui.skija.Path;
 import io.github.humbleui.skija.PathBuilder;
 import io.github.humbleui.skija.PathFillMode;
+import io.github.humbleui.skija.RuntimeEffect;
 import io.github.humbleui.skija.SamplingMode;
+import io.github.humbleui.skija.Shader;
 import io.github.humbleui.skija.Surface;
+import io.github.humbleui.skija.TextLine;
 import io.github.humbleui.skija.Typeface;
 import io.github.humbleui.types.RRect;
 import io.github.humbleui.types.Rect;
@@ -56,7 +62,14 @@ public class PGraphicsSkia extends PGraphics {
 	/** Skia typefaces for fonts made with createFont(), shared by all Skia renderers. */
 	private static final Map<PFont, Typeface> TYPEFACES = Collections.synchronizedMap(new WeakHashMap<>());
 
+	private static Typeface defaultTypeface;
+
+	/** Blends as max(B - A, 0), which none of Skia's built-in modes do. */
+	private static Blender subtractBlender;
+
 	private Surface skSurface;
+	/** The GPU context that skSurface belongs to, or null if it is in main memory. */
+	private DirectContext gpuContext;
 	private Canvas canvas;
 	private boolean ownsSurface;
 	/** Canvas save depth to return to when the clip is removed. */
@@ -65,6 +78,9 @@ public class PGraphicsSkia extends PGraphics {
 	private final Paint fillPaint = new Paint();
 	private final Paint strokePaint = new Paint().setMode(PaintMode.STROKE);
 	private final Paint imagePaint = new Paint();
+	/** Overwrites pixels, whatever the current style. */
+	private final Paint copyPaint = new Paint().setBlendMode(BlendMode.SRC);
+	private boolean hasFillShader, hasStrokeShader;
 	private int filteredTint;
 	private boolean hasTintFilter;
 
@@ -72,6 +88,7 @@ public class PGraphicsSkia extends PGraphics {
 	private final PMatrix2D[] matrixStack = new PMatrix2D[MATRIX_STACK_DEPTH];
 	private int matrixStackDepth;
 	private boolean matrixChanged;
+	private boolean strokeShifted;
 
 	private PathBuilder path;
 	private PathBuilder auxPath;
@@ -79,6 +96,26 @@ public class PGraphicsSkia extends PGraphics {
 	private float[] curveCoordX, curveCoordY, curveDrawX, curveDrawY;
 
 	private Font font;
+	private Typeface fontTypeface;
+
+	/** What was last read from the surface, kept so that loops over get() are fast. */
+	private int[] readback;
+	private boolean readbackValid;
+
+	private record TextKey(Typeface typeface, float size, boolean smooth, String text) {
+	}
+
+	/** Recently drawn or measured text, since shaping it is slow. */
+	private final Map<TextKey, TextLine> textLines = new LinkedHashMap<>(64, 0.75f, true) {
+		@Override
+		protected boolean removeEldestEntry(Map.Entry<TextKey, TextLine> eldest) {
+			if (size() > 1000) {
+				eldest.getValue().close();
+				return true;
+			}
+			return false;
+		}
+	};
 
 	// FRAME
 
@@ -106,14 +143,12 @@ public class PGraphicsSkia extends PGraphics {
 	public void beginDraw() {
 		Surface current = acquireSurface();
 		if (current != skSurface) {
-			if (ownsSurface && skSurface != null) {
-				skSurface.close();
-			}
 			skSurface = current;
 			canvas = skSurface.getCanvas();
 			canvas.save();
 			baseSaveCount = canvas.getSaveCount();
 		}
+		readbackValid = false;
 		boolean antialias = smooth != 0;
 		fillPaint.setAntiAlias(antialias);
 		strokePaint.setAntiAlias(antialias);
@@ -126,17 +161,23 @@ public class PGraphicsSkia extends PGraphics {
 	private Surface acquireSurface() {
 		if (primaryGraphics && surface instanceof PSurfaceSkia) {
 			ownsSurface = false;
+			gpuContext = ((PSurfaceSkia) surface).getContext();
 			return ((PSurfaceSkia) surface).acquireTarget(pixelWidth, pixelHeight);
 		}
 		if (skSurface != null && skSurface.getWidth() == pixelWidth && skSurface.getHeight() == pixelHeight) {
 			return skSurface;
 		}
+		if (skSurface != null) {
+			skSurface.close();
+		}
 		ownsSurface = true;
-		ImageInfo info = ImageInfo.makeS32(pixelWidth, pixelHeight, ColorAlphaType.PREMUL);
+		ImageInfo info = new ImageInfo(pixelWidth, pixelHeight, ColorType.RGBA_8888, ColorAlphaType.PREMUL, ColorSpace.getSRGB());
 		PSurface main = parent == null ? null : parent.getSurface();
 		if (main instanceof PSurfaceSkia && ((PSurfaceSkia) main).isRenderThread()) {
-			return Surface.makeRenderTarget(((PSurfaceSkia) main).getContext(), true, info);
+			gpuContext = ((PSurfaceSkia) main).getContext();
+			return ((PSurfaceSkia) main).makeOffscreen(this, info);
 		}
+		gpuContext = null;
 		return Surface.makeRaster(info);
 	}
 
@@ -157,13 +198,26 @@ public class PGraphicsSkia extends PGraphics {
 		super.dispose();
 	}
 
-	/** The canvas, with any pending transformation change applied. */
+	/** The canvas, with the current transformation applied. */
 	private Canvas canvas() {
-		if (matrixChanged) {
-			float d = pixelDensity;
-			canvas.setMatrix(new Matrix33(d * matrix.m00, d * matrix.m01, d * matrix.m02, d * matrix.m10, d * matrix.m11,
-					d * matrix.m12, 0, 0, 1));
+		return canvas(false);
+	}
+
+	/**
+	 * The canvas, set up for filling or stroking. Strokes are moved by half a pixel so
+	 * that a 1 pixel line at whole coordinates covers one row of pixels instead of
+	 * half covering two. The default renderer does the same, and also has
+	 * ENABLE_STROKE_PURE to prevent it.
+	 */
+	private Canvas canvas(boolean forStroke) {
+		readbackValid = false;
+		boolean shift = forStroke && smooth != 0 && !hints[ENABLE_STROKE_PURE];
+		if (matrixChanged || shift != strokeShifted) {
+			float d = pixelDensity, offset = shift ? 0.5f : 0;
+			canvas.setMatrix(new Matrix33(d * matrix.m00, d * matrix.m01, d * matrix.m02 + offset, d * matrix.m10, d * matrix.m11,
+					d * matrix.m12 + offset, 0, 0, 1));
 			matrixChanged = false;
+			strokeShifted = shift;
 		}
 		return canvas;
 	}
@@ -174,12 +228,44 @@ public class PGraphicsSkia extends PGraphics {
 	protected void fillFromCalc() {
 		super.fillFromCalc();
 		fillPaint.setColor(fillColor);
+		setFillShader(null);
+	}
+
+	@Override
+	public void noFill() {
+		super.noFill();
+		setFillShader(null);
+	}
+
+	@Override
+	public void noStroke() {
+		super.noStroke();
+		setStrokeShader(null);
+	}
+
+	/** Fills with a shader until the fill is next changed. */
+	void setFillShader(Shader shader) {
+		if (shader != null || hasFillShader) {
+			fillPaint.setShader(shader);
+			fillPaint.setColor(shader == null ? fillColor : 0xFF000000);
+			hasFillShader = shader != null;
+		}
+	}
+
+	/** Strokes with a shader until the stroke is next changed. */
+	void setStrokeShader(Shader shader) {
+		if (shader != null || hasStrokeShader) {
+			strokePaint.setShader(shader);
+			strokePaint.setColor(shader == null ? strokeColor : 0xFF000000);
+			hasStrokeShader = shader != null;
+		}
 	}
 
 	@Override
 	protected void strokeFromCalc() {
 		super.strokeFromCalc();
 		strokePaint.setColor(strokeColor);
+		setStrokeShader(null);
 	}
 
 	@Override
@@ -215,9 +301,14 @@ public class PGraphicsSkia extends PGraphics {
 			case EXCLUSION : mode = BlendMode.EXCLUSION; break;
 			case MULTIPLY : mode = BlendMode.MULTIPLY; break;
 			case SCREEN : mode = BlendMode.SCREEN; break;
+			case SUBTRACT :
+				fillPaint.setBlender(subtractBlender());
+				strokePaint.setBlender(subtractBlender());
+				imagePaint.setBlender(subtractBlender());
+				return;
 			case REPLACE : mode = BlendMode.SRC; break;
 			default :
-				showMissingWarning("blendMode"); // TODO SUBTRACT needs a custom blender
+				showMissingWarning("blendMode");
 				return;
 		}
 		fillPaint.setBlendMode(mode);
@@ -225,8 +316,19 @@ public class PGraphicsSkia extends PGraphics {
 		imagePaint.setBlendMode(mode);
 	}
 
+	private static synchronized Blender subtractBlender() {
+		if (subtractBlender == null) {
+			try (RuntimeEffect effect = RuntimeEffect.makeForBlender(
+					"half4 main(half4 a, half4 b) { return half4(max(b.rgb - a.rgb, 0), min(a.a + b.a, 1)); }")) {
+				subtractBlender = effect.makeBlender(null);
+			}
+		}
+		return subtractBlender;
+	}
+
 	@Override
 	protected void backgroundImpl() {
+		readbackValid = false;
 		// clear() respects the clip but ignores the transformation and blend mode,
 		// which is also how the default renderer behaves.
 		canvas.clear(backgroundAlpha ? backgroundColor : backgroundColor | 0xFF000000);
@@ -257,7 +359,7 @@ public class PGraphicsSkia extends PGraphics {
 	@Override
 	public void line(float x1, float y1, float x2, float y2) {
 		if (stroke) {
-			canvas().drawLine(x1, y1, x2, y2, strokePaint);
+			canvas(true).drawLine(x1, y1, x2, y2, strokePaint);
 		}
 	}
 
@@ -287,7 +389,7 @@ public class PGraphicsSkia extends PGraphics {
 				canvas().drawPath(p, fillPaint);
 			}
 			if (stroke) {
-				canvas().drawPath(p, strokePaint);
+				canvas(true).drawPath(p, strokePaint);
 			}
 		}
 	}
@@ -299,7 +401,7 @@ public class PGraphicsSkia extends PGraphics {
 			canvas().drawRect(r, fillPaint);
 		}
 		if (stroke) {
-			canvas().drawRect(r, strokePaint);
+			canvas(true).drawRect(r, strokePaint);
 		}
 	}
 
@@ -310,7 +412,7 @@ public class PGraphicsSkia extends PGraphics {
 			canvas().drawRRect(r, fillPaint);
 		}
 		if (stroke) {
-			canvas().drawRRect(r, strokePaint);
+			canvas(true).drawRRect(r, strokePaint);
 		}
 	}
 
@@ -321,7 +423,7 @@ public class PGraphicsSkia extends PGraphics {
 			canvas().drawOval(r, fillPaint);
 		}
 		if (stroke) {
-			canvas().drawOval(r, strokePaint);
+			canvas(true).drawOval(r, strokePaint);
 		}
 	}
 
@@ -342,10 +444,10 @@ public class PGraphicsSkia extends PGraphics {
 		if (mode == CHORD) {
 			try (PathBuilder builder = new PathBuilder().addArc(Rect.makeXYWH(x, y, w, h), from, sweep).closePath();
 					Path p = builder.detach()) {
-				canvas().drawPath(p, paint);
+				canvas(paint == strokePaint).drawPath(p, paint);
 			}
 		} else {
-			canvas().drawArc(x, y, x + w, y + h, from, sweep, mode == PIE, paint);
+			canvas(paint == strokePaint).drawArc(x, y, x + w, y + h, from, sweep, mode == PIE, paint);
 		}
 	}
 
@@ -363,6 +465,16 @@ public class PGraphicsSkia extends PGraphics {
 	@Override
 	protected PShape createShapePrimitive(int kind, float... p) {
 		return new PShape(this, kind, p);
+	}
+
+	@Override
+	public PShape loadShape(String filename, String options) {
+		String extension = PApplet.getExtension(filename);
+		if (extension.equals("svg") || extension.equals("svgz")) {
+			return new PShapeSkia(parent.loadXML(filename));
+		}
+		showWarning("Unsupported format: " + filename);
+		return null;
 	}
 
 	@Override
@@ -605,17 +717,56 @@ public class PGraphicsSkia extends PGraphics {
 		}
 		updateTintFilter();
 		int d = img.pixelDensity;
-		Rect source = Rect.makeLTRB(u1 * d, v1 * d, u2 * d, v2 * d);
-		Rect dest = Rect.makeLTRB(x1, y1, x2, y2);
-		SamplingMode sampling = smooth == 0 ? SamplingMode.DEFAULT : SamplingMode.LINEAR;
+		drawImage(img, Rect.makeLTRB(u1 * d, v1 * d, u2 * d, v2 * d), Rect.makeLTRB(x1, y1, x2, y2), imagePaint);
+	}
 
-		if (img instanceof PGraphicsSkia && ((PGraphicsSkia) img).skSurface != null) {
-			// Stays on the GPU when both surfaces are there
-			try (Image snapshot = ((PGraphicsSkia) img).skSurface.makeImageSnapshot()) {
-				canvas().drawImageRect(snapshot, source, dest, sampling, imagePaint, true);
+	private void drawImage(PImage img, Rect source, Rect dest, Paint paint) {
+		SamplingMode sampling = smooth == 0 ? SamplingMode.DEFAULT : SamplingMode.LINEAR;
+		if (img instanceof PGraphicsSkia) {
+			PGraphicsSkia pg = (PGraphicsSkia) img;
+			if (pg.skSurface == null) {
+				return; // not drawn to yet
 			}
+			// Drawing directly from another surface avoids reading it back, but isn't
+			// possible if it belongs to a different GPU context (another window)
+			if (pg.gpuContext == null || pg.gpuContext == gpuContext) {
+				try (Image snapshot = pg.skSurface.makeImageSnapshot()) {
+					canvas().drawImageRect(snapshot, source, dest, sampling, paint, true);
+				}
+				return;
+			}
+		}
+		canvas().drawImageRect(toSkia(img), source, dest, sampling, paint, true);
+	}
+
+	@Override
+	public void copy(int sx, int sy, int sw, int sh, int dx, int dy, int dw, int dh) {
+		copy(this, sx, sy, sw, sh, dx, dy, dw, dh);
+	}
+
+	@Override
+	public void copy(PImage src, int sx, int sy, int sw, int sh, int dx, int dy, int dw, int dh) {
+		int d = src.pixelDensity;
+		try (Paint plain = new Paint()) {
+			drawImage(src, Rect.makeXYWH(sx * d, sy * d, sw * d, sh * d), Rect.makeXYWH(dx, dy, dw, dh), plain);
+		}
+	}
+
+	@Override
+	public void mask(int[] alpha) {
+		if (primaryGraphics) {
+			showWarning("mask() cannot be used on the main drawing surface");
 		} else {
-			canvas().drawImageRect(toSkia(img), source, dest, sampling, imagePaint, true);
+			super.mask(alpha);
+		}
+	}
+
+	@Override
+	public void mask(PImage alpha) {
+		if (primaryGraphics) {
+			showWarning("mask() cannot be used on the main drawing surface");
+		} else {
+			super.mask(alpha);
 		}
 	}
 
@@ -640,13 +791,13 @@ public class PGraphicsSkia extends PGraphics {
 	 */
 	private Image toSkia(PImage img) {
 		Object cached = getCache(img);
-		if (cached instanceof Image && !img.isModified()) {
+		if (cached instanceof Image && !img.isModified() && !(img instanceof PGraphics)) {
 			Image image = (Image) cached;
 			if (image.getWidth() == img.pixelWidth && image.getHeight() == img.pixelHeight) {
 				return image;
 			}
 		}
-		if (img.pixels == null) {
+		if (img.pixels == null || img instanceof PGraphics) {
 			img.loadPixels();
 		}
 		int[] source = img.pixels;
@@ -655,6 +806,8 @@ public class PGraphicsSkia extends PGraphics {
 			for (int i = 0; i < source.length; i++) {
 				source[i] = source[i] << 24 | 0xFFFFFF;
 			}
+		} else if (img.format == RGB) {
+			source = opaque(source);
 		}
 		ColorAlphaType alpha = img.format == RGB ? ColorAlphaType.OPAQUE : ColorAlphaType.UNPREMUL;
 		Image image = Image.makeRasterFromBytes(argbInfo(img.pixelWidth, img.pixelHeight, alpha), toBytes(source),
@@ -671,6 +824,15 @@ public class PGraphicsSkia extends PGraphics {
 		return new ImageInfo(width, height, ColorType.BGRA_8888, alpha, ColorSpace.getSRGB());
 	}
 
+	/** RGB images may have anything in their alpha bits, but Skia needs them set. */
+	private static int[] opaque(int[] rgb) {
+		int[] result = new int[rgb.length];
+		for (int i = 0; i < rgb.length; i++) {
+			result[i] = rgb[i] | 0xFF000000;
+		}
+		return result;
+	}
+
 	private static byte[] toBytes(int[] argb) {
 		byte[] bytes = new byte[argb.length * 4];
 		ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer().put(argb);
@@ -682,38 +844,112 @@ public class PGraphicsSkia extends PGraphics {
 		if (pixels == null || pixels.length != pixelWidth * pixelHeight) {
 			pixels = new int[pixelWidth * pixelHeight];
 		}
-		if (skSurface == null) {
-			return;
+		if (skSurface != null) {
+			System.arraycopy(readback(), 0, pixels, 0, pixels.length);
 		}
+	}
+
+	/** Current contents of the surface, which callers must not modify. */
+	private int[] readback() {
+		int w = skSurface.getWidth(), h = skSurface.getHeight();
+		if (!readbackValid || readback.length != w * h) {
+			if (readback == null || readback.length != w * h) {
+				readback = new int[w * h];
+			}
+			try (Bitmap bitmap = new Bitmap()) {
+				bitmap.allocPixels(argbInfo(w, h, ColorAlphaType.UNPREMUL));
+				skSurface.readPixels(bitmap, 0, 0);
+				ByteBuffer.wrap(bitmap.readPixels()).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer().get(readback);
+			}
+			readbackValid = true;
+		}
+		return readback;
+	}
+
+	/** Overwrites part of the surface, ignoring the clip, transformation and blend mode. */
+	private void writePixels(int[] argb, int w, int h, int x, int y) {
+		readbackValid = false;
 		try (Bitmap bitmap = new Bitmap()) {
-			bitmap.allocPixels(argbInfo(pixelWidth, pixelHeight, ColorAlphaType.UNPREMUL));
-			skSurface.readPixels(bitmap, 0, 0);
-			ByteBuffer.wrap(bitmap.readPixels()).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer().get(pixels);
+			bitmap.installPixels(argbInfo(w, h, ColorAlphaType.UNPREMUL), toBytes(argb), w * 4L);
+			skSurface.writePixels(bitmap, x, y);
 		}
 	}
 
 	@Override
 	public void updatePixels(int x, int y, int w, int h) {
 		if (pixels != null && skSurface != null) {
-			try (Bitmap bitmap = new Bitmap()) {
-				bitmap.installPixels(argbInfo(pixelWidth, pixelHeight, ColorAlphaType.UNPREMUL), toBytes(pixels), pixelWidth * 4L);
-				skSurface.writePixels(bitmap, 0, 0);
-			}
+			writePixels(pixels, pixelWidth, pixelHeight, 0, 0);
 		}
 		modified = true;
 	}
 
+	@Override
+	public int get(int x, int y) {
+		if (x < 0 || y < 0 || x >= pixelWidth || y >= pixelHeight || skSurface == null) {
+			return 0;
+		}
+		return readback()[y * pixelWidth + x];
+	}
+
+	@Override
+	protected void getImpl(int sourceX, int sourceY, int sourceWidth, int sourceHeight, PImage target, int targetX, int targetY) {
+		if (skSurface == null) {
+			return;
+		}
+		int[] source = readback();
+		for (int row = 0; row < sourceHeight; row++) {
+			System.arraycopy(source, (sourceY + row) * pixelWidth + sourceX, target.pixels,
+					(targetY + row) * target.pixelWidth + targetX, sourceWidth);
+		}
+	}
+
+	@Override
+	public void set(int x, int y, int argb) {
+		if (x < 0 || y < 0 || x >= pixelWidth || y >= pixelHeight) {
+			return;
+		}
+		// Drawn as a rectangle because, unlike pixel writes, Skia can batch those
+		readbackValid = false;
+		canvas.resetMatrix();
+		matrixChanged = true;
+		copyPaint.setColor(argb);
+		canvas.drawRect(Rect.makeXYWH(x, y, 1, 1), copyPaint);
+	}
+
+	@Override
+	protected void setImpl(PImage source, int sourceX, int sourceY, int sourceWidth, int sourceHeight, int targetX, int targetY) {
+		if (source instanceof PGraphics) {
+			source.loadPixels();
+		}
+		int[] region = source.pixels;
+		if (sourceWidth != source.pixelWidth || sourceHeight != source.pixelHeight) {
+			region = new int[sourceWidth * sourceHeight];
+			for (int row = 0; row < sourceHeight; row++) {
+				System.arraycopy(source.pixels, (sourceY + row) * source.pixelWidth + sourceX, region, row * sourceWidth, sourceWidth);
+			}
+		}
+		writePixels(source.format == RGB ? opaque(region) : region, sourceWidth, sourceHeight, targetX, targetY);
+	}
+
 	// TEXT
+
+	/** The font Processing uses when a sketch doesn't choose one. */
+	static synchronized Typeface defaultTypeface() {
+		if (defaultTypeface == null) {
+			try (InputStream input = PApplet.class.getResourceAsStream("/font/ProcessingSansPro-Regular.ttf")) {
+				defaultTypeface = input == null ? null : load(input.readAllBytes());
+			} catch (java.io.IOException e) {
+				showWarning("Could not read the default font: " + e.getMessage());
+			}
+		}
+		return defaultTypeface;
+	}
 
 	@Override
 	protected PFont createDefaultFont(float size) {
 		PFont created = super.createDefaultFont(size);
-		try (InputStream input = PApplet.class.getResourceAsStream("/font/ProcessingSansPro-Regular.ttf")) {
-			if (input != null) {
-				register(created, input.readAllBytes());
-			}
-		} catch (java.io.IOException e) {
-			showWarning("Could not read the default font: " + e.getMessage());
+		if (defaultTypeface() != null) {
+			TYPEFACES.put(created, defaultTypeface());
 		}
 		return created;
 	}
@@ -723,19 +959,17 @@ public class PGraphicsSkia extends PGraphics {
 		PFont created = super.createFont(name, size, smooth, charset);
 		String lower = name.toLowerCase();
 		if (created != null && (lower.endsWith(".ttf") || lower.endsWith(".otf"))) {
-			register(created, parent.loadBytes(name));
+			Typeface typeface = load(parent.loadBytes(name));
+			if (typeface != null) {
+				TYPEFACES.put(created, typeface);
+			}
 		}
 		return created;
 	}
 
-	private static void register(PFont font, byte[] file) {
-		if (file != null) {
-			try (Data data = Data.makeFromBytes(file)) {
-				Typeface typeface = FontMgr.getDefault().makeFromData(data);
-				if (typeface != null) {
-					TYPEFACES.put(font, typeface);
-				}
-			}
+	private static Typeface load(byte[] file) {
+		try (Data data = Data.makeFromBytes(file)) {
+			return FontMgr.getDefault().makeFromData(data);
 		}
 	}
 
@@ -762,7 +996,7 @@ public class PGraphicsSkia extends PGraphics {
 
 	@Override
 	protected void handleTextSize(float size) {
-		Typeface typeface = typefaceFor(textFont);
+		Typeface typeface = fontTypeface = typefaceFor(textFont);
 		if (font != null) {
 			font.close();
 			font = null;
@@ -782,7 +1016,7 @@ public class PGraphicsSkia extends PGraphics {
 		if (font == null) {
 			return super.textWidthImpl(buffer, start, stop);
 		}
-		return start == stop ? 0 : font.measureTextWidth(new String(buffer, start, stop - start));
+		return start == stop ? 0 : textLine(buffer, start, stop).getWidth();
 	}
 
 	@Override
@@ -790,8 +1024,15 @@ public class PGraphicsSkia extends PGraphics {
 		if (font == null) {
 			super.textLineImpl(buffer, start, stop, x, y);
 		} else if (start != stop) {
-			canvas().drawString(new String(buffer, start, stop - start), x, y, font, fillPaint);
+			canvas().drawTextLine(textLine(buffer, start, stop), x, y, fillPaint);
 		}
+	}
+
+	/** Shapes text, with kerning and substitutes for characters missing from the font. */
+	private TextLine textLine(char[] buffer, int start, int stop) {
+		String text = new String(buffer, start, stop - start);
+		return textLines.computeIfAbsent(new TextKey(fontTypeface, textSize, textFont.isSmooth(), text),
+				key -> TextLine.make(text, font));
 	}
 
 	// TRANSFORMATIONS

@@ -1,7 +1,12 @@
 package micycle.processingSkia;
 
+import java.lang.ref.PhantomReference;
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
 import java.net.URL;
 import java.nio.IntBuffer;
+import java.util.HashMap;
+import java.util.Map;
 
 import javax.swing.ImageIcon;
 
@@ -12,11 +17,13 @@ import com.jogamp.opengl.GLCapabilities;
 import com.jogamp.opengl.GLEventListener;
 
 import io.github.humbleui.skija.BackendRenderTarget;
-import io.github.humbleui.skija.BackendState;
 import io.github.humbleui.skija.ColorSpace;
 import io.github.humbleui.skija.ColorType;
 import io.github.humbleui.skija.DirectContext;
+import io.github.humbleui.skija.Font;
 import io.github.humbleui.skija.FramebufferFormat;
+import io.github.humbleui.skija.ImageInfo;
+import io.github.humbleui.skija.Paint;
 import io.github.humbleui.skija.Surface;
 import io.github.humbleui.skija.SurfaceOrigin;
 import processing.awt.PImageAWT;
@@ -46,6 +53,11 @@ public class PSurfaceSkia extends PSurfaceJOGL {
 	private int targetWidth, targetHeight;
 	private Thread renderThread;
 	private GL2ES3 gl;
+	private int stopColor;
+
+	/** Surfaces of createGraphics(), to close here once their owners are garbage. */
+	private final Map<Reference<PGraphicsSkia>, Surface> offscreen = new HashMap<>();
+	private final ReferenceQueue<PGraphicsSkia> discarded = new ReferenceQueue<>();
 
 	public PSurfaceSkia(PGraphicsSkia graphics) {
 		// The superclass takes its GL helper from a PGraphicsOpenGL, so give it one
@@ -109,6 +121,29 @@ public class PSurfaceSkia extends PSurfaceJOGL {
 		return target;
 	}
 
+	/**
+	 * Creates a GPU surface for createGraphics(). This class keeps hold of it so that
+	 * it isn't finalized on another thread, where using the GPU context is unsafe.
+	 */
+	Surface makeOffscreen(PGraphicsSkia owner, ImageInfo info) {
+		Surface created = Surface.makeRenderTarget(context, true, info);
+		offscreen.put(new PhantomReference<>(owner, discarded), created);
+		return created;
+	}
+
+	private void closeDiscarded() {
+		Reference<?> reference;
+		while ((reference = discarded.poll()) != null) {
+			closeIfOpen(offscreen.remove(reference));
+		}
+	}
+
+	private static void closeIfOpen(Surface surface) {
+		if (surface != null && !surface.isClosed()) {
+			surface.close();
+		}
+	}
+
 	private void createTarget(int width, int height) {
 		gl.glGenFramebuffers(1, framebuffer);
 		gl.glGenRenderbuffers(2, renderbuffers);
@@ -163,16 +198,54 @@ public class PSurfaceSkia extends PSurfaceJOGL {
 		if (target == null) {
 			return;
 		}
-		gl.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, framebuffer.get(0));
-		gl.glBindFramebuffer(GL.GL_DRAW_FRAMEBUFFER, 0);
+		int x = 0, y = 0;
 		gl.glDisable(GL.GL_SCISSOR_TEST); // Skia may leave this on, and it affects blits
-		gl.glBlitFramebuffer(0, 0, targetWidth, targetHeight, 0, 0, targetWidth, targetHeight, GL.GL_COLOR_BUFFER_BIT, GL.GL_NEAREST);
-		context.reset(BackendState.GL_RENDER_TARGET, BackendState.GL_VIEW);
+		gl.glBindFramebuffer(GL.GL_DRAW_FRAMEBUFFER, 0);
+		if (pgl.presentMode()) {
+			int color = sketch.sketchWindowColor();
+			gl.glColorMask(true, true, true, true);
+			gl.glClearColor((color >> 16 & 0xFF) / 255f, (color >> 8 & 0xFF) / 255f, (color & 0xFF) / 255f, 1);
+			gl.glClear(GL.GL_COLOR_BUFFER_BIT);
+			x = (int) (pgl.presentX() * scale());
+			y = (int) (pgl.presentY() * scale());
+		}
+		gl.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, framebuffer.get(0));
+		gl.glBlitFramebuffer(0, 0, targetWidth, targetHeight, x, y, x + targetWidth, y + targetHeight, GL.GL_COLOR_BUFFER_BIT,
+				GL.GL_NEAREST);
+		context.resetGLAll();
+		if (pgl.presentMode() && stopColor != 0) {
+			drawStopButton();
+		}
+	}
+
+	private float scale() {
+		return PApplet.platform == PConstants.MACOS ? getCurrentPixelScale() : getPixelScale();
+	}
+
+	@Override
+	public void placePresent(int stopColor) {
+		this.stopColor = stopColor;
+		super.placePresent(stopColor);
+	}
+
+	/** Labels the area at the lower left that the superclass treats as a stop button. */
+	private void drawStopButton() {
+		int w = window.getSurfaceWidth(), h = window.getSurfaceHeight();
+		try (BackendRenderTarget backend = BackendRenderTarget.makeGL(w, h, 0, 0, 0, FramebufferFormat.GR_GL_RGBA8);
+				Surface screen = Surface.wrapBackendRenderTarget(context, backend, SurfaceOrigin.BOTTOM_LEFT, ColorType.RGBA_8888,
+						ColorSpace.getSRGB());
+				Paint paint = new Paint().setColor(stopColor | 0xFF000000);
+				Font font = new Font(PGraphicsSkia.defaultTypeface(), 14 * scale())) {
+			screen.getCanvas().drawString("stop", 21 * scale(), h - 24 * scale(), font, paint);
+			context.flushAndSubmit(screen);
+		}
 	}
 
 	private void release() {
 		if (context != null) {
 			releaseTarget();
+			offscreen.values().forEach(PSurfaceSkia::closeIfOpen);
+			offscreen.clear();
 			context.close();
 			context = null;
 		}
@@ -222,6 +295,7 @@ public class PSurfaceSkia extends PSurfaceJOGL {
 				sketch.handleDraw();
 				flush();
 			}
+			closeDiscarded();
 			// Always present: JOGL swaps buffers even if the sketch didn't draw.
 			present();
 
@@ -237,8 +311,7 @@ public class PSurfaceSkia extends PSurfaceJOGL {
 			if (context == null || onEventThread()) {
 				return;
 			}
-			float scale = PApplet.platform == PConstants.MACOS ? getCurrentPixelScale() : getPixelScale();
-			setSize((int) (w / scale), (int) (h / scale));
+			setSize((int) (w / scale()), (int) (h / scale()));
 		}
 
 		@Override
