@@ -31,6 +31,7 @@ import processing.core.PApplet;
 import processing.core.PConstants;
 import processing.core.PGraphics;
 import processing.core.PImage;
+import processing.opengl.PGL;
 import processing.opengl.PGraphics2D;
 import processing.opengl.PSurfaceJOGL;
 
@@ -54,6 +55,7 @@ public class PSurfaceSkia extends PSurfaceJOGL {
 	private Thread renderThread;
 	private GL2ES3 gl;
 	private int stopColor;
+	private ShaderRunner shaderRunner;
 
 	/** Surfaces of createGraphics(), to close here once their owners are garbage. */
 	private final Map<Reference<PGraphicsSkia>, Surface> offscreen = new HashMap<>();
@@ -108,6 +110,18 @@ public class PSurfaceSkia extends PSurfaceJOGL {
 
 	DirectContext getContext() {
 		return context;
+	}
+
+	PGL getPGL() {
+		return pgl;
+	}
+
+	/** For running GLSL shaders on the render thread. */
+	ShaderRunner getShaderRunner() {
+		if (shaderRunner == null) {
+			shaderRunner = new ShaderRunner(context);
+		}
+		return shaderRunner;
 	}
 
 	/** Returns a surface of the given size, replacing the current one if it differs. */
@@ -248,6 +262,7 @@ public class PSurfaceSkia extends PSurfaceJOGL {
 			offscreen.clear();
 			context.close();
 			context = null;
+			shaderRunner = null;
 		}
 	}
 
@@ -296,6 +311,9 @@ public class PSurfaceSkia extends PSurfaceJOGL {
 				flush();
 			}
 			closeDiscarded();
+			if (shaderRunner != null) {
+				shaderRunner.deleteDiscarded();
+			}
 			// Always present: JOGL swaps buffers even if the sketch didn't draw.
 			present();
 
@@ -319,6 +337,7 @@ public class PSurfaceSkia extends PSurfaceJOGL {
 			if (context != null) {
 				context.abandon(); // the GL context is going away along with its resources
 				context = null;
+				shaderRunner = null;
 				target = null;
 				framebuffer.put(0, 0);
 			}

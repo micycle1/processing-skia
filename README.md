@@ -32,7 +32,15 @@ Import it by typing the line above: *Sketch → Import Library* adds a plain `im
 
 It supports the same drawing functions as the default renderer, and `createGraphics(w, h, SKIA)`. `g.getNative()` returns the Skija [`Canvas`](https://github.com/HumbleUI/Skija/), with the sketch's transformation applied, for everything else. Call it again each frame and after changing the transformation.
 
-Not supported: 3D, `texture()` and `PShader`.
+GLSL shaders work as in P2D, with `loadShader()`, `filter(shader)`, and `shader()` for fills and images. They need a window, and these are different:
+* Strokes and text are drawn without the shader.
+* A vertex shader only gets the corners of a rectangle around each shape, so it can't be used to move vertices.
+* `vertTexCoord` goes from 0 to 1 across the shape.
+* `resolution` is always in pixels, like `gl_FragCoord`, whatever the `pixelDensity()`.
+
+A shader is run once for every shape if it uses `vertTexCoord` or an image, or if its uniforms or the fill change in between. Otherwise shapes share the result. See the *skiaShaders* example.
+
+Not supported: 3D, `texture()`, and shaders for points, lines and lights.
 
 As with the default renderer, strokes are offset by half a pixel so that thin lines are crisp. `hint(ENABLE_STROKE_PURE)` turns that off.
 

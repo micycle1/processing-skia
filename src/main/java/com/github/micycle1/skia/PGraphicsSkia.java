@@ -11,6 +11,8 @@ import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.function.BiConsumer;
 
+import com.jogamp.opengl.GL;
+
 import io.github.humbleui.skija.Bitmap;
 import io.github.humbleui.skija.BlendMode;
 import io.github.humbleui.skija.Blender;
@@ -57,6 +59,7 @@ import processing.core.PMatrix2D;
 import processing.core.PMatrix3D;
 import processing.core.PShape;
 import processing.core.PSurface;
+import processing.opengl.PShader;
 
 /**
  * A 2D renderer that draws with Skia. Behaviour follows Processing's default
@@ -125,6 +128,19 @@ public class PGraphicsSkia extends PGraphics {
 	private Font font;
 	private Typeface fontTypeface;
 
+	/** The shader for fills and images, or null. */
+	private PShaderSkia glslShader;
+	private int textureWrap = CLAMP;
+	/** The canvas as the last frame left it, kept only once a shader has asked for it. */
+	private Image previousFrame;
+	private boolean keepPreviousFrame;
+
+	/** What a shader last drew, for any more shapes that would get the same. */
+	private record ShaderResult(PShaderSkia shader, int version, int color, boolean complete, Image image) {
+	}
+
+	private ShaderResult shaderResult;
+
 	/** What was last read from the surface, kept so that loops over get() are fast. */
 	private int[] readback;
 	private boolean readbackValid;
@@ -177,6 +193,10 @@ public class PGraphicsSkia extends PGraphics {
 			layers.clear();
 		}
 		readbackValid = false;
+		forgetShaderResult();
+		if (keepPreviousFrame) {
+			takePreviousFrame();
+		}
 		boolean antialias = smooth != 0;
 		fillPaint.setAntiAlias(antialias);
 		strokePaint.setAntiAlias(antialias);
@@ -224,6 +244,11 @@ public class PGraphicsSkia extends PGraphics {
 
 	@Override
 	public void dispose() {
+		forgetShaderResult();
+		if (previousFrame != null) {
+			previousFrame.close();
+			previousFrame = null;
+		}
 		if (ownsSurface && skSurface != null) {
 			skSurface.close();
 			skSurface = null;
@@ -630,6 +655,20 @@ public class PGraphicsSkia extends PGraphics {
 
 	/** Fills and strokes something, given its bounds and how to draw it with a paint. */
 	private void draw(Rect bounds, BiConsumer<Canvas, Paint> shape) {
+		if (!fill || glslShader == null || !canUse(glslShader, false)) {
+			drawStyled(bounds, shape);
+			return;
+		}
+		try (Shader result = shadeShape(bounds)) {
+			if (result != null) {
+				fillPaint.setShader(result).setColor(0xFF000000);
+				drawStyled(bounds, shape);
+				fillPaint.setShader(fillShader).setColor(fillShader == null ? fillColor : 0xFF000000);
+			}
+		}
+	}
+
+	private void drawStyled(Rect bounds, BiConsumer<Canvas, Paint> shape) {
 		if (effect == null || !fill || !stroke) {
 			if (fill) {
 				shape.accept(canvas(), fillPaint);
@@ -974,6 +1013,20 @@ public class PGraphicsSkia extends PGraphics {
 		if (img.width <= 0 || img.height <= 0 || outline != null) {
 			return;
 		}
+		if (glslShader != null && canUse(glslShader, true)) {
+			Rect dest = Rect.makeLTRB(Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2));
+			float w = img.width, h = img.height;
+			// From corners given in any order to left, top, right and bottom
+			float[] uv = { (x1 <= x2 ? u1 : u2) / w, (y1 <= y2 ? v1 : v2) / h, (x1 <= x2 ? u2 : u1) / w, (y1 <= y2 ? v2 : v1) / h };
+			try (Image result = runShader(dest, uv, img, tint ? tintColor : 0xFFFFFFFF, false);
+					Shader shader = result == null ? null : inPlace(result);
+					Paint paint = compositePaint(1).setShader(shader)) {
+				if (shader != null) {
+					canvas().drawRect(dest, paint);
+				}
+			}
+			return;
+		}
 		updateTintFilter();
 		int d = img.pixelDensity;
 		drawImage(img, Rect.makeLTRB(u1 * d, v1 * d, u2 * d, v2 * d), Rect.makeLTRB(x1, y1, x2, y2), imagePaint);
@@ -1051,7 +1104,7 @@ public class PGraphicsSkia extends PGraphics {
 	 * held in main memory: Skia uploads it as needed, and it can be garbage
 	 * collected on any thread.
 	 */
-	private Image toSkia(PImage img) {
+	Image toSkia(PImage img) {
 		Object cached = getCache(img);
 		if (cached instanceof Image && !img.isModified() && !(img instanceof PGraphics)) {
 			Image image = (Image) cached;
@@ -1062,21 +1115,269 @@ public class PGraphicsSkia extends PGraphics {
 		if (img.pixels == null || img instanceof PGraphics) {
 			img.loadPixels();
 		}
-		int[] source = img.pixels;
-		if (img.format == ALPHA) {
-			source = source.clone();
-			for (int i = 0; i < source.length; i++) {
-				source[i] = source[i] << 24 | 0xFFFFFF;
-			}
-		} else if (img.format == RGB) {
-			source = opaque(source);
-		}
+		int[] source = argb(img);
 		ColorAlphaType alpha = img.format == RGB ? ColorAlphaType.OPAQUE : ColorAlphaType.UNPREMUL;
 		Image image = Image.makeRasterFromBytes(argbInfo(img.pixelWidth, img.pixelHeight, alpha), toBytes(source),
 				img.pixelWidth * 4L);
 		setCache(img, image);
 		img.setModified(false);
 		return image;
+	}
+
+	/** The image's pixels as ARGB, whatever its format. */
+	static int[] argb(PImage img) {
+		if (img.format == ALPHA) {
+			int[] result = img.pixels.clone();
+			for (int i = 0; i < result.length; i++) {
+				result[i] = result[i] << 24 | 0xFFFFFF;
+			}
+			return result;
+		}
+		return img.format == RGB ? opaque(img.pixels) : img.pixels;
+	}
+
+	// GLSL SHADERS
+
+	/**
+	 * Loads a fragment shader written in GLSL, as for P2D. It can be used with
+	 * shader() on fills and images, and with filter().
+	 */
+	@Override
+	public PShader loadShader(String fragFilename) {
+		return loadShader(fragFilename, null);
+	}
+
+	@Override
+	public PShader loadShader(String fragFilename, String vertFilename) {
+		PSurface main = parent.getSurface();
+		if (!(main instanceof PSurfaceSkia)) {
+			showWarning("Shaders need a window opened with size(w, h, SKIA)");
+			return null;
+		}
+		if (vertFilename != null) {
+			showWarning("With SKIA, a vertex shader only gets the corners of a rectangle around each shape. Use P2D to move vertices.");
+		}
+		return PShaderSkia.load(parent, ((PSurfaceSkia) main).getPGL(), fragFilename, vertFilename);
+	}
+
+	/** Uses a shader for fills and images from now on. Strokes and text aren't affected. */
+	@Override
+	public void shader(PShader shader) {
+		if (shader == null || shader instanceof PShaderSkia) {
+			PShaderSkia s = (PShaderSkia) shader;
+			if (s != null && !s.forShapes && !s.forImages) {
+				showWarning("Point, line and light shaders aren't supported by SKIA");
+				return;
+			}
+			glslShader = s;
+		} else {
+			showWarning("This shader belongs to another renderer. Use loadShader() to load it.");
+		}
+	}
+
+	@Override
+	public void shader(PShader shader, int kind) {
+		if (kind == TRIANGLES) {
+			shader(shader);
+		} else {
+			showWarning("Point, line and light shaders aren't supported by SKIA");
+		}
+	}
+
+	@Override
+	public void resetShader() {
+		glslShader = null;
+	}
+
+	@Override
+	public void resetShader(int kind) {
+		if (kind == TRIANGLES) {
+			resetShader();
+		}
+	}
+
+	@Override
+	public void textureWrap(int wrap) {
+		textureWrap = wrap;
+	}
+
+	@Override
+	public void filter(PShader shader) {
+		if (!(shader instanceof PShaderSkia)) {
+			showWarning("This shader belongs to another renderer. Use loadShader() to load it.");
+			return;
+		}
+		boolean begin = skSurface == null;
+		if (begin) {
+			beginDraw();
+		}
+		PShaderSkia s = (PShaderSkia) shader;
+		if (!s.forShapes && !s.forImages) {
+			showWarning("Point, line and light shaders aren't supported by SKIA");
+		} else if (!layers.isEmpty()) {
+			warnIfInLayer();
+		} else if (canRunShaders()) {
+			PShaderSkia current = glslShader;
+			glslShader = s;
+			try (Image result = runShader(null, new float[] { 0, 0, 1, 1 }, this, tint ? tintColor : 0xFFFFFFFF, primaryGraphics)) {
+				canvas.resetMatrix();
+				matrixChanged = true;
+				readbackValid = false;
+				canvas.drawImage(result, 0, 0, copyPaint.setColor(0xFF000000));
+			} finally {
+				glslShader = current;
+			}
+		}
+		if (begin) {
+			endDraw();
+		}
+	}
+
+	private boolean canRunShaders() {
+		PSurface main = parent == null ? null : parent.getSurface();
+		if (gpuContext != null && main instanceof PSurfaceSkia && ((PSurfaceSkia) main).isRenderThread()
+				&& ((PSurfaceSkia) main).getContext() == gpuContext) {
+			return true;
+		}
+		showWarning("Shaders only work while drawing in, or to a PGraphics created in, setup() or draw() of a SKIA sketch");
+		return false;
+	}
+
+	private boolean canUse(PShaderSkia shader, boolean forImage) {
+		if (!(forImage ? shader.forImages : shader.forShapes)) {
+			showWarning(forImage ? "Your shader needs to be of TEXTURE type to draw images, so they are drawn without it"
+					: "Your shader needs to be of COLOR type to draw shapes, so they are drawn without it");
+			return false;
+		}
+		return canRunShaders();
+	}
+
+	/** Runs the current shader for a shape, or reuses the last result if it would be the same. */
+	private Shader shadeShape(Rect bounds) {
+		ShaderRunner runner = ((PSurfaceSkia) parent.getSurface()).getShaderRunner();
+		runner.prepare(glslShader);
+		float[] uv = { 0, 0, 1, 1 };
+		if (!glslShader.samplers.isEmpty() || runner.usesTexCoords(glslShader) || runner.usesPreviousFrame(glslShader)) {
+			try (Image result = runShader(bounds, uv, null, fillColor, false)) {
+				return result == null ? null : inPlace(result);
+			}
+		}
+		// The result depends only on where it is, so once a second shape wants it, do the whole canvas
+		ShaderResult last = shaderResult;
+		boolean again = last != null && last.shader == glslShader && last.version == glslShader.version && last.color == fillColor;
+		if (!again || !last.complete) {
+			Image result = runShader(again ? null : bounds, uv, null, fillColor, false);
+			if (result == null) {
+				return null;
+			}
+			forgetShaderResult();
+			shaderResult = new ShaderResult(glslShader, glslShader.version, fillColor, again, result);
+		}
+		return inPlace(shaderResult.image);
+	}
+
+	private void forgetShaderResult() {
+		if (shaderResult != null) {
+			shaderResult.image.close();
+			shaderResult = null;
+		}
+	}
+
+	/** Paints with a canvas-sized image such that it lines up with the canvas, or returns null if nothing can be seen. */
+	private Shader inPlace(Image image) {
+		PMatrix2D inverse = deviceMatrix();
+		return inverse.invert() ? image.makeShader(FilterTileMode.CLAMP, FilterTileMode.CLAMP, SamplingMode.DEFAULT, toSkia(inverse)) : null;
+	}
+
+	private PMatrix2D deviceMatrix() {
+		PMatrix2D m = new PMatrix2D();
+		m.scale(pixelDensity);
+		m.apply(matrix);
+		return m;
+	}
+
+	private static Matrix33 toSkia(PMatrix2D m) {
+		return new Matrix33(m.m00, m.m01, m.m02, m.m10, m.m11, m.m12, 0, 0, 1);
+	}
+
+	/**
+	 * Runs the current shader over a rectangle, or the whole canvas if it is null.
+	 * Returns a canvas-sized image, or null if the rectangle can't be seen.
+	 *
+	 * @param uv texture coordinates of the left, top, right and bottom
+	 */
+	private Image runShader(Rect area, float[] uv, PImage img, int color, boolean opaque) {
+		PMatrix2D m = area == null ? new PMatrix2D() : deviceMatrix();
+		float x = 0, y = 0, w = pixelWidth, h = pixelHeight, marginX = 0, marginY = 0;
+		if (area != null) {
+			x = area.getLeft();
+			y = area.getTop();
+			w = Math.max(area.getWidth(), 1e-6f);
+			h = Math.max(area.getHeight(), 1e-6f);
+			// Go a little further, since pixels on the edge are partly covered
+			marginX = 2 / PApplet.mag(m.m00, m.m10);
+			marginY = 2 / PApplet.mag(m.m01, m.m11);
+			if (m.determinant() == 0 || Float.isInfinite(marginX) || Float.isInfinite(marginY)) {
+				return null;
+			}
+		}
+		float[] corners = new float[4 * ShaderRunner.VERTEX_SIZE];
+		float left = pixelWidth, top = pixelHeight, right = 0, bottom = 0;
+		for (int i = 0; i < 4; i++) {
+			float px = i % 2 == 0 ? x - marginX : x + w + marginX, py = i / 2 == 0 ? y - marginY : y + h + marginY;
+			float dx = m.multX(px, py), dy = m.multY(px, py);
+			left = Math.min(left, dx);
+			right = Math.max(right, dx);
+			top = Math.min(top, dy);
+			bottom = Math.max(bottom, dy);
+			int o = i * ShaderRunner.VERTEX_SIZE;
+			corners[o] = 2 * dx / pixelWidth - 1;
+			corners[o + 1] = 1 - 2 * dy / pixelHeight;
+			corners[o + 3] = 1;
+			corners[o + 4] = (color >> 16 & 0xFF) / 255f;
+			corners[o + 5] = (color >> 8 & 0xFF) / 255f;
+			corners[o + 6] = (color & 0xFF) / 255f;
+			corners[o + 7] = (color >>> 24) / 255f;
+			corners[o + 8] = PApplet.map(px, x, x + w, uv[0], uv[2]);
+			corners[o + 9] = PApplet.map(py, y, y + h, uv[1], uv[3]);
+		}
+		int x1 = Math.max(0, PApplet.floor(left)), x2 = Math.min(pixelWidth, PApplet.ceil(right));
+		int y1 = Math.max(0, PApplet.floor(top)), y2 = Math.min(pixelHeight, PApplet.ceil(bottom));
+		if (x1 >= x2 || y1 >= y2) {
+			return null;
+		}
+		ShaderRunner runner = ((PSurfaceSkia) parent.getSurface()).getShaderRunner();
+		runner.prepare(glslShader);
+		Image previous = null;
+		if (runner.usesPreviousFrame(glslShader)) {
+			keepPreviousFrame = true;
+			if (previousFrame == null) {
+				takePreviousFrame();
+			}
+			previous = previousFrame;
+		}
+		try (Image snapshot = img == null ? null : snapshotOf(img)) {
+			return runner.run(glslShader, this, corners, new int[] { x1, pixelHeight - y2, x2 - x1, y2 - y1 }, img, snapshot, previous,
+					textureWrap == REPEAT ? GL.GL_REPEAT : GL.GL_CLAMP_TO_EDGE, opaque);
+		}
+	}
+
+	private void takePreviousFrame() {
+		if (previousFrame != null) {
+			previousFrame.close();
+		}
+		previousFrame = skSurface.makeImageSnapshot();
+	}
+
+	/** The current contents of a graphics object that can be used directly, or null for other images. */
+	Image snapshotOf(PImage img) {
+		if (img instanceof PGraphicsSkia) {
+			PGraphicsSkia pg = (PGraphicsSkia) img;
+			if (pg.skSurface != null && (pg.gpuContext == null || pg.gpuContext == gpuContext)) {
+				return pg.skSurface.makeImageSnapshot();
+			}
+		}
+		return null;
 	}
 
 	// PIXELS
