@@ -49,6 +49,7 @@ import io.github.humbleui.skija.RuntimeEffect;
 import io.github.humbleui.skija.SamplingMode;
 import io.github.humbleui.skija.Shader;
 import io.github.humbleui.skija.Surface;
+import io.github.humbleui.skija.TextBlob;
 import io.github.humbleui.skija.TextLine;
 import io.github.humbleui.skija.Typeface;
 import io.github.humbleui.types.RRect;
@@ -98,17 +99,21 @@ public class PGraphicsSkia extends PGraphics {
 	private boolean hasTintFilter;
 
 	/** Style that Processing doesn't have, so which PStyle can't hold. */
-	private record SkiaStyle(Shader fillShader, Shader strokeShader, float[] dash, float dashOffset, ImageFilter effect) {
+	private record SkiaStyle(Shader fillShader, Shader strokeShader, float[] dash, float dashOffset, Effect effect) {
 	}
 
 	private final Deque<SkiaStyle> skiaStyles = new ArrayDeque<>();
 	private float[] dash;
 	private float dashOffset;
 	/** Blur or shadow for everything that is drawn, or null. */
-	private ImageFilter effect;
+	private Effect effect;
+
+	/** A filter, the same for only the shadow if it is one, and how far beyond a shape its result can reach. */
+	private record Effect(ImageFilter filter, ImageFilter shadow, float reach) {
+	}
 
 	/** What to go back to when a layer ends. */
-	private record Layer(int baseSaveCount, int blendMode, ImageFilter effect) {
+	private record Layer(int baseSaveCount, int blendMode, Effect effect) {
 	}
 
 	private final Deque<Layer> layers = new ArrayDeque<>();
@@ -408,7 +413,7 @@ public class PGraphicsSkia extends PGraphics {
 	 */
 	public void blur(float radius) {
 		// As in CSS and canvas shadows, the standard deviation is half the radius
-		setEffect(radius > 0 ? ImageFilter.makeBlur(radius / 2, radius / 2, FilterTileMode.DECAL) : null);
+		setEffect(radius > 0 ? new Effect(ImageFilter.makeBlur(radius / 2, radius / 2, FilterTileMode.DECAL), null, radius * 1.5f) : null);
 	}
 
 	/**
@@ -418,7 +423,9 @@ public class PGraphicsSkia extends PGraphics {
 	 */
 	public void dropShadow(float offsetX, float offsetY, float radius, int color) {
 		float sigma = Math.max(radius, 0) / 2;
-		setEffect(ImageFilter.makeDropShadow(offsetX, offsetY, sigma, sigma, color));
+		float reach = Math.max(Math.abs(offsetX), Math.abs(offsetY)) + 3 * sigma;
+		setEffect(new Effect(ImageFilter.makeDropShadow(offsetX, offsetY, sigma, sigma, color),
+				ImageFilter.makeDropShadowOnly(offsetX, offsetY, sigma, sigma, color), reach));
 	}
 
 	/** Turns off blur() and dropShadow(). */
@@ -426,9 +433,10 @@ public class PGraphicsSkia extends PGraphics {
 		setEffect(null);
 	}
 
-	private void setEffect(ImageFilter filter) {
-		if (filter != effect) {
-			effect = filter;
+	private void setEffect(Effect newEffect) {
+		if (newEffect != effect) {
+			effect = newEffect;
+			ImageFilter filter = effect == null ? null : effect.filter;
 			fillPaint.setImageFilter(filter);
 			strokePaint.setImageFilter(filter);
 			imagePaint.setImageFilter(filter);
@@ -612,7 +620,7 @@ public class PGraphicsSkia extends PGraphics {
 			strokePaint.setPathEffect(null); // a point could fall in a gap
 		}
 		// A circle, or an upright square if the stroke cap isn't ROUND
-		canvas(true).drawPoint(x, y, strokePaint);
+		drawStroke(Rect.makeXYWH(x, y, 0, 0), (c, paint) -> c.drawPoint(x, y, paint));
 		if (dash != null) {
 			updateDash();
 		}
@@ -621,7 +629,7 @@ public class PGraphicsSkia extends PGraphics {
 	@Override
 	public void line(float x1, float y1, float x2, float y2) {
 		if (stroke && outline == null) {
-			canvas(true).drawLine(x1, y1, x2, y2, strokePaint);
+			drawStroke(orderedRect(x1, y1, x2, y2), (c, paint) -> c.drawLine(x1, y1, x2, y2, paint));
 		}
 	}
 
@@ -676,7 +684,11 @@ public class PGraphicsSkia extends PGraphics {
 		if (pieces != null) {
 			try (PathBuilder builder = pieces; Path p = builder.detach()) {
 				pieces = null;
-				canvas().drawPath(p, fillPaint);
+				if (effect == null) {
+					canvas().drawPath(p, fillPaint);
+				} else {
+					drawWithEffect(p.getBounds(), true, false, (c, paint) -> c.drawPath(p, paint));
+				}
 			}
 		}
 	}
@@ -707,26 +719,70 @@ public class PGraphicsSkia extends PGraphics {
 	}
 
 	private void drawStyled(Rect bounds, BiConsumer<Canvas, Paint> shape) {
-		if (effect == null || !fill || !stroke) {
-			if (fill) {
-				shape.accept(canvas(), fillPaint);
-			}
-			if (stroke) {
-				shape.accept(canvas(true), strokePaint);
-			}
+		if (effect != null) {
+			drawWithEffect(bounds, fill, stroke, shape);
 			return;
 		}
-		// Apply the effect to the fill and stroke as one, or the stroke's shadow would fall on the fill
-		float reach = 1 + strokeWeight * 5; // half the weight, times the miter limit
+		if (fill) {
+			shape.accept(canvas(), fillPaint);
+		}
+		if (stroke) {
+			shape.accept(canvas(true), strokePaint);
+		}
+	}
+
+	/** Strokes something that is never filled. */
+	private void drawStroke(Rect bounds, BiConsumer<Canvas, Paint> shape) {
+		if (effect != null) {
+			drawWithEffect(bounds, false, true, shape);
+		} else {
+			shape.accept(canvas(true), strokePaint);
+		}
+	}
+
+	/**
+	 * Applies the effect to the fill and stroke as one, or the stroke's shadow would fall on
+	 * the fill. A shadow is drawn by itself, with the shape on top. Skia can draw both at once,
+	 * but on a GPU that leaves parts of earlier shapes around later ones.
+	 */
+	private void drawWithEffect(Rect bounds, boolean fills, boolean strokes, BiConsumer<Canvas, Paint> shape) {
+		float reach = effect.reach + (strokes ? 1 + strokeWeight * 5 : 1); // half the weight, times the miter limit
+		boolean grouped = effect.shadow != null && blendMode != BLEND;
 		try (Paint composite = compositePaint(1);
 				Paint plainFill = fillPaint.makeClone().setImageFilter(null).setBlendMode(BlendMode.SRC_OVER);
 				Paint plainStroke = strokePaint.makeClone().setImageFilter(null).setBlendMode(BlendMode.SRC_OVER)) {
-			int count = canvas().saveLayer(Rect.makeLTRB(bounds.getLeft() - reach, bounds.getTop() - reach,
-					bounds.getRight() + reach, bounds.getBottom() + reach), composite);
-			shape.accept(canvas(), plainFill);
-			shape.accept(canvas(true), plainStroke);
-			canvas.restoreToCount(count);
+			int count = canvas().save();
+			canvas.clipRect(Rect.makeLTRB(bounds.getLeft() - reach, bounds.getTop() - reach, bounds.getRight() + reach,
+					bounds.getBottom() + reach));
+			if (grouped) { // blend the shape and its shadow as one
+				composite.setImageFilter(null);
+				canvas.saveLayer((Rect) null, composite);
+				composite.setBlendMode(BlendMode.SRC_OVER);
+			}
+			if (effect.shadow != null) {
+				composite.setImageFilter(effect.shadow);
+			}
+			int inner = canvas.saveLayer((Rect) null, composite);
+			fillAndStroke(shape, fills ? plainFill : null, strokes ? plainStroke : null);
+			canvas.restoreToCount(inner);
 			matrixChanged = true; // restoring also reverts the canvas transformation
+			if (effect.shadow != null) {
+				fillAndStroke(shape, fills ? plainFill : null, strokes ? plainStroke : null);
+			}
+			canvas.restoreToCount(count);
+			matrixChanged = true;
+		}
+		if (grouped && gpuContext != null) {
+			gpuContext.flush(); // or parts of this layer can show up in the next
+		}
+	}
+
+	private void fillAndStroke(BiConsumer<Canvas, Paint> shape, Paint fillWith, Paint strokeWith) {
+		if (fillWith != null) {
+			shape.accept(canvas(), fillWith);
+		}
+		if (strokeWith != null) {
+			shape.accept(canvas(true), strokeWith);
 		}
 	}
 
@@ -1554,7 +1610,16 @@ public class PGraphicsSkia extends PGraphics {
 		if (font == null) {
 			super.textLineImpl(buffer, start, stop, x, y);
 		} else if (start != stop && outline == null) {
-			canvas().drawTextLine(textLine(buffer, start, stop), x, y, fillPaint);
+			TextLine line = textLine(buffer, start, stop);
+			if (effect == null) {
+				canvas().drawTextLine(line, x, y, fillPaint);
+				return;
+			}
+			try (TextBlob blob = line.getTextBlob()) {
+				if (blob != null) { // it is null for spaces
+					drawWithEffect(blob.getBounds().offset(x, y), true, false, (c, paint) -> c.drawTextLine(line, x, y, paint));
+				}
+			}
 		}
 	}
 
