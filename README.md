@@ -30,8 +30,27 @@ void draw() {
 
 Import it by typing the line above: *Sketch → Import Library* adds a plain `import com.github.micycle1.skia.*;`, with which the renderer is called `Skia.SKIA`.
 
-It supports the same drawing functions as the default renderer, and `createGraphics(w, h, SKIA)`. `g.getNative()` returns the Skija [`Canvas`](https://github.com/HumbleUI/Skija/), with the sketch's transformation applied, for blurs, gradients, path effects and so on. Call it again each frame and after changing the transformation.
+It supports the same drawing functions as the default renderer, and `createGraphics(w, h, SKIA)`. `g.getNative()` returns the Skija [`Canvas`](https://github.com/HumbleUI/Skija/), with the sketch's transformation applied, for everything else. Call it again each frame and after changing the transformation.
 
 Not supported: 3D, `texture()` and `PShader`.
 
 As with the default renderer, strokes are offset by half a pixel so that thin lines are crisp. `hint(ENABLE_STROKE_PURE)` turns that off.
+
+### Extras
+Skia can do more than Processing has functions for. `skia(g)` gives access to these, for the sketch or for a `PGraphics` made with `SKIA`:
+
+| | |
+|---|---|
+| `fill(gradient)`, `stroke(gradient)` | Use a `linearGradient(x1, y1, x2, y2, colors...)`, `radialGradient(x, y, radius, colors...)` or `sweepGradient(x, y, colors...)` |
+| `strokeDash(dash, gap, ...)`, `strokeDashOffset(offset)`, `noStrokeDash()` | Dashed strokes |
+| `blur(radius)`, `dropShadow(x, y, radius, color)`, `noEffect()` | Blur, or give a shadow or glow to, whatever is drawn next |
+| `clip(shape)`, `clip(shape, x, y)` | Draw only inside a `PShape`, until `noClip()` |
+| `beginLayer()`, `beginLayer(alpha)`, `endLayer()` | Draw several things as if they were one image, with the blend mode, blur or shadow set beforehand |
+
+```java
+skia(g).fill(linearGradient(0, 0, width, 0, #FF5F6D, #FFC371));
+skia(g).dropShadow(5, 5, 20, color(0, 100));
+circle(200, 200, 100);
+```
+
+`pushStyle()` and `popStyle()` include gradients, dashes, blur and shadows. Pixel functions such as `get()` and `filter()` cannot be used within a layer. See the *skiaExtras* example.

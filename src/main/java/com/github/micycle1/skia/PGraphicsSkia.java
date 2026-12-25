@@ -3,26 +3,32 @@ package com.github.micycle1.skia;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayDeque;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.function.BiConsumer;
 
 import io.github.humbleui.skija.Bitmap;
 import io.github.humbleui.skija.BlendMode;
 import io.github.humbleui.skija.Blender;
 import io.github.humbleui.skija.Canvas;
+import io.github.humbleui.skija.ClipMode;
 import io.github.humbleui.skija.ColorAlphaType;
 import io.github.humbleui.skija.ColorFilter;
 import io.github.humbleui.skija.ColorSpace;
 import io.github.humbleui.skija.ColorType;
 import io.github.humbleui.skija.Data;
 import io.github.humbleui.skija.DirectContext;
+import io.github.humbleui.skija.FilterTileMode;
 import io.github.humbleui.skija.Font;
 import io.github.humbleui.skija.FontEdging;
 import io.github.humbleui.skija.FontMgr;
 import io.github.humbleui.skija.FontStyle;
 import io.github.humbleui.skija.Image;
+import io.github.humbleui.skija.ImageFilter;
 import io.github.humbleui.skija.ImageInfo;
 import io.github.humbleui.skija.Matrix33;
 import io.github.humbleui.skija.Paint;
@@ -31,7 +37,9 @@ import io.github.humbleui.skija.PaintStrokeCap;
 import io.github.humbleui.skija.PaintStrokeJoin;
 import io.github.humbleui.skija.Path;
 import io.github.humbleui.skija.PathBuilder;
+import io.github.humbleui.skija.PathEffect;
 import io.github.humbleui.skija.PathFillMode;
+import io.github.humbleui.skija.PathOp;
 import io.github.humbleui.skija.RuntimeEffect;
 import io.github.humbleui.skija.SamplingMode;
 import io.github.humbleui.skija.Shader;
@@ -80,9 +88,28 @@ public class PGraphicsSkia extends PGraphics {
 	private final Paint imagePaint = new Paint();
 	/** Overwrites pixels, whatever the current style. */
 	private final Paint copyPaint = new Paint().setBlendMode(BlendMode.SRC);
-	private boolean hasFillShader, hasStrokeShader;
+	private Shader fillShader, strokeShader;
 	private int filteredTint;
 	private boolean hasTintFilter;
+
+	/** Style that Processing doesn't have, so which PStyle can't hold. */
+	private record SkiaStyle(Shader fillShader, Shader strokeShader, float[] dash, float dashOffset, ImageFilter effect) {
+	}
+
+	private final Deque<SkiaStyle> skiaStyles = new ArrayDeque<>();
+	private float[] dash;
+	private float dashOffset;
+	/** Blur or shadow for everything that is drawn, or null. */
+	private ImageFilter effect;
+
+	/** What to go back to when a layer ends. */
+	private record Layer(int baseSaveCount, int blendMode, ImageFilter effect) {
+	}
+
+	private final Deque<Layer> layers = new ArrayDeque<>();
+
+	/** While clip(PShape) is collecting the outline of a shape, that outline. Nothing is drawn then. */
+	private Path outline;
 
 	private final PMatrix2D matrix = new PMatrix2D();
 	private final PMatrix2D[] matrixStack = new PMatrix2D[MATRIX_STACK_DEPTH];
@@ -147,6 +174,7 @@ public class PGraphicsSkia extends PGraphics {
 			canvas = skSurface.getCanvas();
 			canvas.save();
 			baseSaveCount = canvas.getSaveCount();
+			layers.clear();
 		}
 		readbackValid = false;
 		boolean antialias = smooth != 0;
@@ -183,6 +211,12 @@ public class PGraphicsSkia extends PGraphics {
 
 	@Override
 	public void endDraw() {
+		if (!layers.isEmpty()) {
+			showWarning("Missing endLayer() before the end of drawing");
+			while (!layers.isEmpty()) {
+				endLayer();
+			}
+		}
 		if (!primaryGraphics) {
 			setModified();
 		}
@@ -245,19 +279,19 @@ public class PGraphicsSkia extends PGraphics {
 
 	/** Fills with a shader until the fill is next changed. */
 	void setFillShader(Shader shader) {
-		if (shader != null || hasFillShader) {
+		if (shader != fillShader) {
 			fillPaint.setShader(shader);
 			fillPaint.setColor(shader == null ? fillColor : 0xFF000000);
-			hasFillShader = shader != null;
+			fillShader = shader;
 		}
 	}
 
 	/** Strokes with a shader until the stroke is next changed. */
 	void setStrokeShader(Shader shader) {
-		if (shader != null || hasStrokeShader) {
+		if (shader != strokeShader) {
 			strokePaint.setShader(shader);
 			strokePaint.setColor(shader == null ? strokeColor : 0xFF000000);
-			hasStrokeShader = shader != null;
+			strokeShader = shader;
 		}
 	}
 
@@ -287,6 +321,115 @@ public class PGraphicsSkia extends PGraphics {
 		strokePaint.setStrokeJoin(
 				join == ROUND ? PaintStrokeJoin.ROUND : join == MITER ? PaintStrokeJoin.MITER : PaintStrokeJoin.BEVEL);
 		strokePaint.setStrokeMiter(10); // the java.awt.BasicStroke default
+	}
+
+	/** Fills with a gradient, or any other Skia shader, until the fill is next changed. */
+	public void fill(Shader shader) {
+		fill = true;
+		setFillShader(shader);
+	}
+
+	/** Strokes with a gradient, or any other Skia shader, until the stroke is next changed. */
+	public void stroke(Shader shader) {
+		stroke = true;
+		setStrokeShader(shader);
+	}
+
+	/**
+	 * Makes strokes dashed. Unless strokeCap() is SQUARE, the caps lengthen each dash
+	 * by the stroke weight.
+	 *
+	 * @param lengths of the dashes and gaps in turn: one number makes them all the same
+	 */
+	public void strokeDash(float... lengths) {
+		float total = 0;
+		for (float length : lengths) {
+			if (!(length >= 0)) {
+				throw new IllegalArgumentException("strokeDash() lengths can't be negative");
+			}
+			total += length;
+		}
+		if (total == 0) {
+			noStrokeDash();
+			return;
+		}
+		// Skia needs an even number. Repeating an odd number is what SVG does.
+		int n = lengths.length;
+		dash = new float[n % 2 == 0 ? n : 2 * n];
+		for (int i = 0; i < dash.length; i++) {
+			dash[i] = lengths[i % n];
+		}
+		updateDash();
+	}
+
+	/** Sets how far into the pattern of dashes a stroke starts. Animate it to make them move. */
+	public void strokeDashOffset(float offset) {
+		dashOffset = offset;
+		updateDash();
+	}
+
+	public void noStrokeDash() {
+		dash = null;
+		updateDash();
+	}
+
+	private void updateDash() {
+		try (PathEffect dashes = dash == null ? null : PathEffect.makeDash(dash, dashOffset)) {
+			strokePaint.setPathEffect(dashes);
+		}
+	}
+
+	/**
+	 * Blurs everything drawn from now on, by about the given distance. Replaces any
+	 * shadow. To blur several things as one, call this before beginLayer().
+	 */
+	public void blur(float radius) {
+		// As in CSS and canvas shadows, the standard deviation is half the radius
+		setEffect(radius > 0 ? ImageFilter.makeBlur(radius / 2, radius / 2, FilterTileMode.DECAL) : null);
+	}
+
+	/**
+	 * Adds a shadow to everything drawn from now on, or a glow if it isn't offset.
+	 * Replaces any blur. The offset follows the current transformation. To give several
+	 * things one shadow, call this before beginLayer().
+	 */
+	public void dropShadow(float offsetX, float offsetY, float radius, int color) {
+		float sigma = Math.max(radius, 0) / 2;
+		setEffect(ImageFilter.makeDropShadow(offsetX, offsetY, sigma, sigma, color));
+	}
+
+	/** Turns off blur() and dropShadow(). */
+	public void noEffect() {
+		setEffect(null);
+	}
+
+	private void setEffect(ImageFilter filter) {
+		if (filter != effect) {
+			effect = filter;
+			fillPaint.setImageFilter(filter);
+			strokePaint.setImageFilter(filter);
+			imagePaint.setImageFilter(filter);
+		}
+	}
+
+	@Override
+	public void pushStyle() {
+		super.pushStyle();
+		skiaStyles.push(new SkiaStyle(fillShader, strokeShader, dash, dashOffset, effect));
+	}
+
+	@Override
+	public void popStyle() {
+		super.popStyle();
+		SkiaStyle s = skiaStyles.pop();
+		setFillShader(s.fillShader);
+		setStrokeShader(s.strokeShader);
+		if (dash != s.dash || dashOffset != s.dashOffset) {
+			dash = s.dash;
+			dashOffset = s.dashOffset;
+			updateDash();
+		}
+		setEffect(s.effect);
 	}
 
 	@Override
@@ -354,16 +497,103 @@ public class PGraphicsSkia extends PGraphics {
 		matrixChanged = true; // restoring also reverts the canvas transformation
 	}
 
+	/**
+	 * Limits drawing to the inside of a shape, placed as by shape(). As with the other
+	 * clip(), this replaces the current clip and ends with noClip(). Whether the shape
+	 * is filled doesn't matter, and any lines, images and text in it are ignored.
+	 */
+	public void clip(PShape shape, float x, float y) {
+		Path clip;
+		outline = new Path();
+		try {
+			shape(shape, x, y);
+		} finally {
+			clip = outline;
+			outline = null;
+		}
+		noClip();
+		canvas.setMatrix(Matrix33.makeScale(pixelDensity));
+		canvas.clipPath(clip, ClipMode.INTERSECT, smooth != 0);
+		clip.close();
+	}
+
+	public void clip(PShape shape) {
+		clip(shape, 0, 0);
+	}
+
+	/** Adds to the outline being collected, which has the sketch's transformation applied. */
+	private void addToOutline(Path p) {
+		try (Path transformed = p.makeTransform(
+				new Matrix33(matrix.m00, matrix.m01, matrix.m02, matrix.m10, matrix.m11, matrix.m12, 0, 0, 1))) {
+			Path union = Path.makeCombining(outline, transformed, PathOp.UNION);
+			if (union != null) {
+				outline.close();
+				outline = union;
+			}
+		}
+	}
+
+	// LAYERS
+
+	/** Starts a layer that is drawn opaquely. */
+	public void beginLayer() {
+		beginLayer(colorModeA);
+	}
+
+	/**
+	 * Starts a layer: what is drawn until endLayer() is combined first and then drawn
+	 * as if it were a single image, using the given alpha and the current blend mode,
+	 * blur or shadow, and clip. The layer itself starts out transparent, with the
+	 * normal blend mode and no blur or shadow. Pixel functions such as get() and
+	 * filter() can't be used within a layer.
+	 */
+	public void beginLayer(float alpha) {
+		try (Paint composite = compositePaint(PApplet.constrain(alpha / colorModeA, 0, 1))) {
+			canvas().saveLayer((Rect) null, composite);
+		}
+		layers.push(new Layer(baseSaveCount, blendMode, effect));
+		baseSaveCount = canvas.getSaveCount();
+		blendMode(BLEND);
+		noEffect();
+	}
+
+	/** Draws the layer, and restores the blend mode, blur or shadow, and clip it started with. */
+	public void endLayer() {
+		if (layers.isEmpty()) {
+			showWarning("Need to call beginLayer() first");
+			return;
+		}
+		canvas.restoreToCount(baseSaveCount - 1);
+		matrixChanged = true;
+		readbackValid = false;
+		Layer layer = layers.pop();
+		baseSaveCount = layer.baseSaveCount;
+		blendMode(layer.blendMode);
+		setEffect(layer.effect);
+	}
+
+	private void warnIfInLayer() {
+		if (!layers.isEmpty()) {
+			showWarning("Pixels can't be read or written between beginLayer() and endLayer()");
+		}
+	}
+
 	// PRIMITIVES
 
 	@Override
 	public void point(float x, float y) {
-		line(x, y, x + POINT_LENGTH, y + POINT_LENGTH);
+		if (dash == null) {
+			line(x, y, x + POINT_LENGTH, y + POINT_LENGTH);
+		} else {
+			strokePaint.setPathEffect(null); // a point could fall in a gap
+			line(x, y, x + POINT_LENGTH, y + POINT_LENGTH);
+			updateDash();
+		}
 	}
 
 	@Override
 	public void line(float x1, float y1, float x2, float y2) {
-		if (stroke) {
+		if (stroke && outline == null) {
 			canvas(true).drawLine(x1, y1, x2, y2, strokePaint);
 		}
 	}
@@ -390,45 +620,71 @@ public class PGraphicsSkia extends PGraphics {
 
 	private void drawPath(PathBuilder builder) {
 		try (Path p = builder.detach()) {
-			if (fill) {
-				canvas().drawPath(p, fillPaint);
-			}
-			if (stroke) {
-				canvas(true).drawPath(p, strokePaint);
+			if (outline != null) {
+				addToOutline(p);
+			} else {
+				draw(p.getBounds(), (c, paint) -> c.drawPath(p, paint));
 			}
 		}
+	}
+
+	/** Fills and strokes something, given its bounds and how to draw it with a paint. */
+	private void draw(Rect bounds, BiConsumer<Canvas, Paint> shape) {
+		if (effect == null || !fill || !stroke) {
+			if (fill) {
+				shape.accept(canvas(), fillPaint);
+			}
+			if (stroke) {
+				shape.accept(canvas(true), strokePaint);
+			}
+			return;
+		}
+		// Apply the effect to the fill and stroke as one, or the stroke's shadow would fall on the fill
+		float reach = 1 + strokeWeight * 5; // half the weight, times the miter limit
+		try (Paint composite = compositePaint(1);
+				Paint plainFill = fillPaint.makeClone().setImageFilter(null).setBlendMode(BlendMode.SRC_OVER);
+				Paint plainStroke = strokePaint.makeClone().setImageFilter(null).setBlendMode(BlendMode.SRC_OVER)) {
+			int count = canvas().saveLayer(Rect.makeLTRB(bounds.getLeft() - reach, bounds.getTop() - reach,
+					bounds.getRight() + reach, bounds.getBottom() + reach), composite);
+			shape.accept(canvas(), plainFill);
+			shape.accept(canvas(true), plainStroke);
+			canvas.restoreToCount(count);
+			matrixChanged = true; // restoring also reverts the canvas transformation
+		}
+	}
+
+	/** For drawing a layer, with the current blend mode and effect. */
+	private Paint compositePaint(float opacity) {
+		return imagePaint.makeClone().setColorFilter(null).setAlphaf(opacity);
 	}
 
 	@Override
 	protected void rectImpl(float x1, float y1, float x2, float y2) {
 		Rect r = orderedRect(x1, y1, x2, y2);
-		if (fill) {
-			canvas().drawRect(r, fillPaint);
-		}
-		if (stroke) {
-			canvas(true).drawRect(r, strokePaint);
+		if (outline != null) {
+			addToOutline(Path.makeRect(r));
+		} else {
+			draw(r, (c, paint) -> c.drawRect(r, paint));
 		}
 	}
 
 	@Override
 	protected void rectImpl(float x1, float y1, float x2, float y2, float tl, float tr, float br, float bl) {
 		RRect r = RRect.makeComplexLTRB(x1, y1, x2, y2, new float[] { tl, tr, br, bl });
-		if (fill) {
-			canvas().drawRRect(r, fillPaint);
-		}
-		if (stroke) {
-			canvas(true).drawRRect(r, strokePaint);
+		if (outline != null) {
+			addToOutline(Path.makeRRect(r));
+		} else {
+			draw(r, (c, paint) -> c.drawRRect(r, paint));
 		}
 	}
 
 	@Override
 	protected void ellipseImpl(float x, float y, float w, float h) {
 		Rect r = orderedRect(x, y, x + w, y + h);
-		if (fill) {
-			canvas().drawOval(r, fillPaint);
-		}
-		if (stroke) {
-			canvas(true).drawOval(r, strokePaint);
+		if (outline != null) {
+			addToOutline(Path.makeOval(r));
+		} else {
+			draw(r, (c, paint) -> c.drawOval(r, paint));
 		}
 	}
 
@@ -437,23 +693,21 @@ public class PGraphicsSkia extends PGraphics {
 		float from = start * RAD_TO_DEG;
 		float sweep = (stop - start) * RAD_TO_DEG;
 		// By default, arcs are filled as a pie but only stroked along the curve.
-		if (fill) {
-			drawArc(x, y, w, h, from, sweep, mode == 0 ? PIE : mode, fillPaint);
-		}
-		if (stroke) {
-			drawArc(x, y, w, h, from, sweep, mode == 0 ? OPEN : mode, strokePaint);
-		}
-	}
-
-	private void drawArc(float x, float y, float w, float h, float from, float sweep, int mode, Paint paint) {
-		if (mode == CHORD) {
-			try (PathBuilder builder = new PathBuilder().addArc(Rect.makeXYWH(x, y, w, h), from, sweep).closePath();
-					Path p = builder.detach()) {
-				canvas(paint == strokePaint).drawPath(p, paint);
+		if (mode == CHORD || outline != null) {
+			try (PathBuilder builder = new PathBuilder()) {
+				if (mode == 0 || mode == PIE) {
+					builder.moveTo(x + w / 2, y + h / 2).arcTo(Rect.makeXYWH(x, y, w, h), from, sweep, false);
+				} else {
+					builder.addArc(Rect.makeXYWH(x, y, w, h), from, sweep);
+				}
+				drawPath(builder.closePath());
 			}
-		} else {
-			canvas(paint == strokePaint).drawArc(x, y, x + w, y + h, from, sweep, mode == PIE, paint);
+			return;
 		}
+		draw(Rect.makeXYWH(x, y, w, h), (c, paint) -> {
+			boolean toCentre = mode == PIE || mode == 0 && paint.getMode() == PaintMode.FILL;
+			c.drawArc(x, y, x + w, y + h, from, sweep, toCentre, paint);
+		});
 	}
 
 	private static Rect orderedRect(float x1, float y1, float x2, float y2) {
@@ -717,7 +971,7 @@ public class PGraphicsSkia extends PGraphics {
 
 	@Override
 	protected void imageImpl(PImage img, float x1, float y1, float x2, float y2, int u1, int v1, int u2, int v2) {
-		if (img.width <= 0 || img.height <= 0) {
+		if (img.width <= 0 || img.height <= 0 || outline != null) {
 			return;
 		}
 		updateTintFilter();
@@ -751,6 +1005,9 @@ public class PGraphicsSkia extends PGraphics {
 
 	@Override
 	public void copy(PImage src, int sx, int sy, int sw, int sh, int dx, int dy, int dw, int dh) {
+		if (src == this) {
+			warnIfInLayer();
+		}
 		int d = src.pixelDensity;
 		try (Paint plain = new Paint()) {
 			drawImage(src, Rect.makeXYWH(sx * d, sy * d, sw * d, sh * d), Rect.makeXYWH(dx, dy, dw, dh), plain);
@@ -856,6 +1113,7 @@ public class PGraphicsSkia extends PGraphics {
 
 	/** Current contents of the surface, which callers must not modify. */
 	private int[] readback() {
+		warnIfInLayer();
 		int w = skSurface.getWidth(), h = skSurface.getHeight();
 		if (!readbackValid || readback.length != w * h) {
 			if (readback == null || readback.length != w * h) {
@@ -873,6 +1131,7 @@ public class PGraphicsSkia extends PGraphics {
 
 	/** Overwrites part of the surface, ignoring the clip, transformation and blend mode. */
 	private void writePixels(int[] argb, int w, int h, int x, int y) {
+		warnIfInLayer();
 		readbackValid = false;
 		try (Bitmap bitmap = new Bitmap()) {
 			bitmap.installPixels(argbInfo(w, h, ColorAlphaType.UNPREMUL), toBytes(argb), w * 4L);
@@ -1028,7 +1287,7 @@ public class PGraphicsSkia extends PGraphics {
 	protected void textLineImpl(char[] buffer, int start, int stop, float x, float y) {
 		if (font == null) {
 			super.textLineImpl(buffer, start, stop, x, y);
-		} else if (start != stop) {
+		} else if (start != stop && outline == null) {
 			canvas().drawTextLine(textLine(buffer, start, stop), x, y, fillPaint);
 		}
 	}
