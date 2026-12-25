@@ -24,6 +24,8 @@ import io.github.humbleui.skija.ColorSpace;
 import io.github.humbleui.skija.ColorType;
 import io.github.humbleui.skija.Data;
 import io.github.humbleui.skija.DirectContext;
+import io.github.humbleui.skija.FilterMipmap;
+import io.github.humbleui.skija.FilterMode;
 import io.github.humbleui.skija.FilterTileMode;
 import io.github.humbleui.skija.Font;
 import io.github.humbleui.skija.FontEdging;
@@ -33,6 +35,7 @@ import io.github.humbleui.skija.Image;
 import io.github.humbleui.skija.ImageFilter;
 import io.github.humbleui.skija.ImageInfo;
 import io.github.humbleui.skija.Matrix33;
+import io.github.humbleui.skija.MipmapMode;
 import io.github.humbleui.skija.Paint;
 import io.github.humbleui.skija.PaintMode;
 import io.github.humbleui.skija.PaintStrokeCap;
@@ -67,8 +70,7 @@ import processing.opengl.PShader;
  */
 public class PGraphicsSkia extends PGraphics {
 
-	/** Length of the tiny line that stands in for a point, as in PGraphicsJava2D. */
-	private static final float POINT_LENGTH = 0.0001f;
+	private static final SamplingMode MIPMAPS = new FilterMipmap(FilterMode.LINEAR, MipmapMode.LINEAR);
 
 	/** Skia typefaces for fonts made with createFont(), shared by all Skia renderers. */
 	private static final Map<PFont, Typeface> TYPEFACES = Collections.synchronizedMap(new WeakHashMap<>());
@@ -123,6 +125,8 @@ public class PGraphicsSkia extends PGraphics {
 	private PathBuilder path;
 	private PathBuilder auxPath;
 	private boolean openContour, breakShape;
+	/** Triangles or quads of the current shape that are yet to be drawn, or null. */
+	private PathBuilder pieces;
 	private float[] curveCoordX, curveCoordY, curveDrawX, curveDrawY;
 
 	private Font font;
@@ -277,6 +281,7 @@ public class PGraphicsSkia extends PGraphics {
 
 	@Override
 	protected void fillFromCalc() {
+		drawPieces(); // they have the previous colour
 		super.fillFromCalc();
 		fillPaint.setColor(fillColor);
 		setFillShader(null);
@@ -297,6 +302,7 @@ public class PGraphicsSkia extends PGraphics {
 	/** Fills with a shader until the fill is next changed. */
 	void setFillShader(Shader shader) {
 		if (shader != fillShader) {
+			drawPieces();
 			fillPaint.setShader(shader);
 			fillPaint.setColor(shader == null ? fillColor : 0xFF000000);
 			fillShader = shader;
@@ -605,12 +611,8 @@ public class PGraphicsSkia extends PGraphics {
 		if (dash != null) {
 			strokePaint.setPathEffect(null); // a point could fall in a gap
 		}
-		if (strokeCap == ROUND) {
-			canvas(true).drawPoint(x, y, strokePaint); // several times faster than a line
-		} else {
-			// Skia would draw an upright square, unlike the default renderer
-			line(x, y, x + POINT_LENGTH, y + POINT_LENGTH);
-		}
+		// A circle, or an upright square if the stroke cap isn't ROUND
+		canvas(true).drawPoint(x, y, strokePaint);
 		if (dash != null) {
 			updateDash();
 		}
@@ -640,6 +642,42 @@ public class PGraphicsSkia extends PGraphics {
 				builder.lineTo(coords[i], coords[i + 1]);
 			}
 			drawPath(builder.closePath());
+		}
+	}
+
+	/**
+	 * Draws one triangle or quad of a shape. Without a stroke they are collected and
+	 * drawn together, or the background would show through where their edges meet.
+	 */
+	private void drawPiece(float... coords) {
+		if (stroke || !fill || outline != null || glslShader != null) {
+			drawPieces();
+			drawPolygon(coords);
+			return;
+		}
+		if (pieces == null) {
+			pieces = new PathBuilder(PathFillMode.WINDING);
+		}
+		// Wind them all the same way, or overlapping ones would cancel out
+		int n = coords.length;
+		float area = 0;
+		for (int i = 0; i < n; i += 2) {
+			area += coords[i] * coords[(i + 3) % n] - coords[(i + 2) % n] * coords[i + 1];
+		}
+		pieces.moveTo(coords[0], coords[1]);
+		for (int i = 2; i < n; i += 2) {
+			int j = area < 0 ? n - i : i;
+			pieces.lineTo(coords[j], coords[j + 1]);
+		}
+		pieces.closePath();
+	}
+
+	private void drawPieces() {
+		if (pieces != null) {
+			try (PathBuilder builder = pieces; Path p = builder.detach()) {
+				pieces = null;
+				canvas().drawPath(p, fillPaint);
+			}
 		}
 	}
 
@@ -824,28 +862,28 @@ public class PGraphicsSkia extends PGraphics {
 				break;
 			case TRIANGLES :
 				if (vertexCount % 3 == 0) {
-					triangle(vx(3), vy(3), vx(2), vy(2), x, y);
+					drawPiece(vx(3), vy(3), vx(2), vy(2), x, y);
 				}
 				break;
 			case TRIANGLE_STRIP :
 				if (vertexCount >= 3) {
-					triangle(vx(2), vy(2), x, y, vx(3), vy(3));
+					drawPiece(vx(2), vy(2), x, y, vx(3), vy(3));
 				}
 				break;
 			case TRIANGLE_FAN :
 				if (vertexCount >= 3) {
-					triangle(vertices[0][X], vertices[0][Y], vx(2), vy(2), x, y);
+					drawPiece(vertices[0][X], vertices[0][Y], vx(2), vy(2), x, y);
 				}
 				break;
 			case QUAD :
 			case QUADS :
 				if (vertexCount % 4 == 0) {
-					quad(vx(4), vy(4), vx(3), vy(3), vx(2), vy(2), x, y);
+					drawPiece(vx(4), vy(4), vx(3), vy(3), vx(2), vy(2), x, y);
 				}
 				break;
 			case QUAD_STRIP :
 				if (vertexCount >= 4 && vertexCount % 2 == 0) {
-					quad(vx(4), vy(4), vx(2), vy(2), x, y, vx(3), vy(3));
+					drawPiece(vx(4), vy(4), vx(2), vy(2), x, y, vx(3), vy(3));
 				}
 				break;
 			default :
@@ -946,6 +984,7 @@ public class PGraphicsSkia extends PGraphics {
 			auxPath.close();
 			auxPath = null;
 		}
+		drawPieces();
 		shape = 0;
 	}
 
@@ -1032,7 +1071,9 @@ public class PGraphicsSkia extends PGraphics {
 	}
 
 	private void drawImage(PImage img, Rect source, Rect dest, Paint paint) {
-		SamplingMode sampling = smooth == 0 ? SamplingMode.DEFAULT : SamplingMode.LINEAR;
+		// Mipmaps blend in pixels from outside the source, so they only suit whole images
+		boolean mipmap = smooth != 0 && isWhole(img, source) && isShrunk(source, dest);
+		SamplingMode sampling = smooth == 0 ? SamplingMode.DEFAULT : mipmap ? MIPMAPS : SamplingMode.LINEAR;
 		if (img instanceof PGraphicsSkia) {
 			PGraphicsSkia pg = (PGraphicsSkia) img;
 			if (pg.skSurface == null) {
@@ -1042,12 +1083,24 @@ public class PGraphicsSkia extends PGraphics {
 			// possible if it belongs to a different GPU context (another window)
 			if (pg.gpuContext == null || pg.gpuContext == gpuContext) {
 				try (Image snapshot = pg.skSurface.makeImageSnapshot()) {
-					canvas().drawImageRect(snapshot, source, dest, sampling, paint, true);
+					canvas().drawImageRect(snapshot, source, dest, sampling, paint, !mipmap);
 				}
 				return;
 			}
 		}
-		canvas().drawImageRect(toSkia(img), source, dest, sampling, paint, true);
+		canvas().drawImageRect(toSkia(img), source, dest, sampling, paint, !mipmap);
+	}
+
+	private static boolean isWhole(PImage img, Rect source) {
+		return source.getLeft() == 0 && source.getTop() == 0 && source.getRight() == img.pixelWidth
+				&& source.getBottom() == img.pixelHeight;
+	}
+
+	/** Whether an image will cover fewer pixels than it has, in either direction. */
+	private boolean isShrunk(Rect source, Rect dest) {
+		float w = Math.abs(dest.getWidth()) * pixelDensity * PApplet.mag(matrix.m00, matrix.m10);
+		float h = Math.abs(dest.getHeight()) * pixelDensity * PApplet.mag(matrix.m01, matrix.m11);
+		return w < source.getWidth() || h < source.getHeight();
 	}
 
 	@Override

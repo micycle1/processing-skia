@@ -15,6 +15,7 @@ import org.junit.Test;
 
 import processing.awt.PGraphicsJava2D;
 import processing.core.PApplet;
+import processing.core.PImage;
 import processing.core.PShape;
 
 /** Checks what the renderer can do beyond Processing's own functions, drawing in main memory. */
@@ -362,6 +363,79 @@ public class ExtrasTest {
 		g.arc(50, 50, 30, 30, 0, 2);
 		g.loadPixels();
 		return g.pixels.clone();
+	}
+
+	// DIFFERENCES FROM THE DEFAULT RENDERER
+
+	@Test
+	public void adjoiningPiecesHaveNoSeams() {
+		g.fill(0);
+		g.beginShape(TRIANGLE_STRIP);
+		for (float x = 10.37f; x < 90; x += 5) {
+			g.vertex(x, 10);
+			g.vertex(x, 90);
+		}
+		g.endShape();
+		for (int x = 12; x < 84; x++) {
+			assertColor(BLACK, x, 50);
+		}
+	}
+
+	@Test
+	public void overlappingPiecesDoNotCancelOut() {
+		g.fill(0);
+		g.beginShape(TRIANGLES);
+		g.vertex(10, 10);
+		g.vertex(90, 10);
+		g.vertex(10, 90);
+		g.vertex(10, 10);
+		g.vertex(10, 90);
+		g.vertex(90, 10);
+		g.endShape();
+		assertColor(BLACK, 30, 30);
+	}
+
+	@Test
+	public void piecesKeepTheirOwnFill() {
+		g.beginShape(QUADS);
+		int[] colors = { RED, GREEN, BLUE };
+		for (int i = 0; i < 3; i++) {
+			g.fill(colors[i]);
+			g.vertex(i * 30, 0);
+			g.vertex(i * 30 + 30, 0);
+			g.vertex(i * 30 + 30, 30);
+			g.vertex(i * 30, 30);
+		}
+		g.endShape();
+		for (int i = 0; i < 3; i++) {
+			assertColor(colors[i], i * 30 + 15, 15);
+		}
+	}
+
+	@Test
+	public void pointsWithoutRoundCapsAreUprightSquares() {
+		g.stroke(0);
+		g.strokeWeight(20);
+		for (int cap : new int[] { SQUARE, PROJECT }) {
+			g.background(255);
+			g.strokeCap(cap);
+			g.point(50, 50);
+			assertColor(BLACK, 42, 42);
+			assertColor(BLACK, 58, 58);
+			assertColor(WHITE, 50, 37);
+		}
+	}
+
+	@Test
+	public void shrunkImagesAreAveraged() {
+		PImage checks = new PImage(800, 800, RGB);
+		for (int i = 0; i < checks.pixels.length; i++) {
+			checks.pixels[i] = (i % 800 / 3 + i / 800 / 3) % 2 == 0 ? BLACK : WHITE;
+		}
+		g.image(checks, 0, 0, 100, 100);
+		for (int i = 10; i < 90; i++) {
+			assertColor(0xFF808080, i, 50, 40);
+		}
 	}
 
 	@Test
