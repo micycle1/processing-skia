@@ -1,5 +1,5 @@
 import micycle.processingSkia.SkiaCanvas;
-import org.jetbrains.skija.*;
+import io.github.humbleui.skija.*;
 
 Canvas canvas;
 Font font;

@@ -2,14 +2,14 @@ package micycle.processingSkia;
 
 import java.nio.IntBuffer;
 
-import org.jetbrains.skija.BackendRenderTarget;
-import org.jetbrains.skija.Canvas;
-import org.jetbrains.skija.ColorSpace;
-import org.jetbrains.skija.DirectContext;
-import org.jetbrains.skija.FramebufferFormat;
-import org.jetbrains.skija.Surface;
-import org.jetbrains.skija.SurfaceColorFormat;
-import org.jetbrains.skija.SurfaceOrigin;
+import io.github.humbleui.skija.BackendRenderTarget;
+import io.github.humbleui.skija.Canvas;
+import io.github.humbleui.skija.ColorSpace;
+import io.github.humbleui.skija.ColorType;
+import io.github.humbleui.skija.DirectContext;
+import io.github.humbleui.skija.FramebufferFormat;
+import io.github.humbleui.skija.Surface;
+import io.github.humbleui.skija.SurfaceOrigin;
 
 import com.jogamp.newt.event.WindowEvent;
 import com.jogamp.newt.event.WindowListener;
@@ -69,7 +69,7 @@ public class SkiaCanvas {
 
 		context = DirectContext.makeGL();
 
-		surface = Surface.makeFromBackendRenderTarget(context, renderTarget, SurfaceOrigin.BOTTOM_LEFT, SurfaceColorFormat.RGBA_8888,
+		surface = Surface.wrapBackendRenderTarget(context, renderTarget, SurfaceOrigin.BOTTOM_LEFT, ColorType.RGBA_8888,
 				ColorSpace.getSRGB());
 
 		canvas = surface.getCanvas();
@@ -79,8 +79,8 @@ public class SkiaCanvas {
 			@Override
 			public void windowResized(WindowEvent e) {
 				renderTarget = BackendRenderTarget.makeGL(window.getWidth(), window.getHeight(), 0, 8, fbId, FramebufferFormat.GR_GL_RGBA8);
-				surface = Surface.makeFromBackendRenderTarget(context, renderTarget, SurfaceOrigin.BOTTOM_LEFT,
-						SurfaceColorFormat.RGBA_8888, ColorSpace.getSRGB());
+				surface = Surface.wrapBackendRenderTarget(context, renderTarget, SurfaceOrigin.BOTTOM_LEFT,
+						ColorType.RGBA_8888, ColorSpace.getSRGB());
 				canvas = surface.getCanvas();
 			}
 
