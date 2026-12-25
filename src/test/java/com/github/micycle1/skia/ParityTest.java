@@ -287,15 +287,19 @@ public class ParityTest {
 
 	@Test
 	public void blendModes() {
-		int[] modes = { BLEND, ADD, SUBTRACT, DARKEST, LIGHTEST, DIFFERENCE, EXCLUSION, MULTIPLY, SCREEN };
+		int[] modes = { BLEND, ADD, SUBTRACT, DARKEST, LIGHTEST, DIFFERENCE, EXCLUSION, MULTIPLY, SCREEN, OVERLAY, HARD_LIGHT,
+				SOFT_LIGHT, DODGE, BURN };
 		for (int mode : modes) {
+			// In these modes PImage.blendColor() mistakenly uses the source's blue for all
+			// channels, so they can only be compared using a grey
+			boolean grey = mode == SOFT_LIGHT || mode == BURN;
 			for (int alpha : new int[] { 255, 120 }) {
 				compare("blendMode" + mode + "alpha" + alpha, 0, FLAT, g -> {
 					g.noStroke();
 					g.fill(40, 120, 200);
 					g.rect(0, 0, 100, 160);
 					g.blendMode(mode);
-					g.fill(200, 90, 60, alpha);
+					g.fill(grey ? 110 : 200, grey ? 110 : 90, grey ? 110 : 60, alpha);
 					g.rect(30, 30, 140, 100);
 				});
 			}

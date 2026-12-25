@@ -301,6 +301,11 @@ public class PGraphicsSkia extends PGraphics {
 			case EXCLUSION : mode = BlendMode.EXCLUSION; break;
 			case MULTIPLY : mode = BlendMode.MULTIPLY; break;
 			case SCREEN : mode = BlendMode.SCREEN; break;
+			case OVERLAY : mode = BlendMode.OVERLAY; break;
+			case HARD_LIGHT : mode = BlendMode.HARD_LIGHT; break;
+			case SOFT_LIGHT : mode = BlendMode.SOFT_LIGHT; break;
+			case DODGE : mode = BlendMode.COLOR_DODGE; break;
+			case BURN : mode = BlendMode.COLOR_BURN; break;
 			case SUBTRACT :
 				fillPaint.setBlender(subtractBlender());
 				strokePaint.setBlender(subtractBlender());
