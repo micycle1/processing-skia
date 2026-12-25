@@ -135,12 +135,6 @@ public class PGraphicsSkia extends PGraphics {
 	private Image previousFrame;
 	private boolean keepPreviousFrame;
 
-	/** What a shader last drew, for any more shapes that would get the same. */
-	private record ShaderResult(PShaderSkia shader, int version, int color, boolean complete, Image image) {
-	}
-
-	private ShaderResult shaderResult;
-
 	/** What was last read from the surface, kept so that loops over get() are fast. */
 	private int[] readback;
 	private boolean readbackValid;
@@ -193,7 +187,6 @@ public class PGraphicsSkia extends PGraphics {
 			layers.clear();
 		}
 		readbackValid = false;
-		forgetShaderResult();
 		if (keepPreviousFrame) {
 			takePreviousFrame();
 		}
@@ -244,7 +237,6 @@ public class PGraphicsSkia extends PGraphics {
 
 	@Override
 	public void dispose() {
-		forgetShaderResult();
 		if (previousFrame != null) {
 			previousFrame.close();
 			previousFrame = null;
@@ -607,11 +599,19 @@ public class PGraphicsSkia extends PGraphics {
 
 	@Override
 	public void point(float x, float y) {
-		if (dash == null) {
-			line(x, y, x + POINT_LENGTH, y + POINT_LENGTH);
-		} else {
+		if (!stroke || outline != null) {
+			return;
+		}
+		if (dash != null) {
 			strokePaint.setPathEffect(null); // a point could fall in a gap
+		}
+		if (strokeCap == ROUND) {
+			canvas(true).drawPoint(x, y, strokePaint); // several times faster than a line
+		} else {
+			// Skia would draw an upright square, unlike the default renderer
 			line(x, y, x + POINT_LENGTH, y + POINT_LENGTH);
+		}
+		if (dash != null) {
 			updateDash();
 		}
 	}
@@ -659,7 +659,7 @@ public class PGraphicsSkia extends PGraphics {
 			drawStyled(bounds, shape);
 			return;
 		}
-		try (Shader result = shadeShape(bounds)) {
+		try (Shader result = shaderRunner().paint(this, shaderPass(bounds, new float[] { 0, 0, 1, 1 }, null, fillColor))) {
 			if (result != null) {
 				fillPaint.setShader(result).setColor(0xFF000000);
 				drawStyled(bounds, shape);
@@ -1018,8 +1018,7 @@ public class PGraphicsSkia extends PGraphics {
 			float w = img.width, h = img.height;
 			// From corners given in any order to left, top, right and bottom
 			float[] uv = { (x1 <= x2 ? u1 : u2) / w, (y1 <= y2 ? v1 : v2) / h, (x1 <= x2 ? u2 : u1) / w, (y1 <= y2 ? v2 : v1) / h };
-			try (Image result = runShader(dest, uv, img, tint ? tintColor : 0xFFFFFFFF, false);
-					Shader shader = result == null ? null : inPlace(result);
+			try (Shader shader = shaderRunner().paint(this, shaderPass(dest, uv, img, tint ? tintColor : 0xFFFFFFFF));
 					Paint paint = compositePaint(1).setShader(shader)) {
 				if (shader != null) {
 					canvas().drawRect(dest, paint);
@@ -1217,15 +1216,13 @@ public class PGraphicsSkia extends PGraphics {
 		} else if (!layers.isEmpty()) {
 			warnIfInLayer();
 		} else if (canRunShaders()) {
-			PShaderSkia current = glslShader;
-			glslShader = s;
-			try (Image result = runShader(null, new float[] { 0, 0, 1, 1 }, this, tint ? tintColor : 0xFFFFFFFF, primaryGraphics)) {
+			ShaderRunner.Pass pass = new ShaderRunner.Pass(s, new PMatrix2D(), null, new float[] { 0, 0, 1, 1 }, this,
+					tint ? tintColor : 0xFFFFFFFF, glWrap(), primaryGraphics);
+			try (Image result = shaderRunner().run(this, pass)) {
 				canvas.resetMatrix();
 				matrixChanged = true;
 				readbackValid = false;
 				canvas.drawImage(result, 0, 0, copyPaint.setColor(0xFF000000));
-			} finally {
-				glslShader = current;
 			}
 		}
 		if (begin) {
@@ -1252,114 +1249,29 @@ public class PGraphicsSkia extends PGraphics {
 		return canRunShaders();
 	}
 
-	/** Runs the current shader for a shape, or reuses the last result if it would be the same. */
-	private Shader shadeShape(Rect bounds) {
-		ShaderRunner runner = ((PSurfaceSkia) parent.getSurface()).getShaderRunner();
-		runner.prepare(glslShader);
-		float[] uv = { 0, 0, 1, 1 };
-		if (!glslShader.samplers.isEmpty() || runner.usesTexCoords(glslShader) || runner.usesPreviousFrame(glslShader)) {
-			try (Image result = runShader(bounds, uv, null, fillColor, false)) {
-				return result == null ? null : inPlace(result);
-			}
-		}
-		// The result depends only on where it is, so once a second shape wants it, do the whole canvas
-		ShaderResult last = shaderResult;
-		boolean again = last != null && last.shader == glslShader && last.version == glslShader.version && last.color == fillColor;
-		if (!again || !last.complete) {
-			Image result = runShader(again ? null : bounds, uv, null, fillColor, false);
-			if (result == null) {
-				return null;
-			}
-			forgetShaderResult();
-			shaderResult = new ShaderResult(glslShader, glslShader.version, fillColor, again, result);
-		}
-		return inPlace(shaderResult.image);
+	private ShaderRunner shaderRunner() {
+		return ((PSurfaceSkia) parent.getSurface()).getShaderRunner();
 	}
 
-	private void forgetShaderResult() {
-		if (shaderResult != null) {
-			shaderResult.image.close();
-			shaderResult = null;
-		}
+	/** Describes how to run the current shader for something about to be drawn. */
+	private ShaderRunner.Pass shaderPass(Rect area, float[] uv, PImage image, int color) {
+		PMatrix2D toPixels = new PMatrix2D();
+		toPixels.scale(pixelDensity);
+		toPixels.apply(matrix);
+		return new ShaderRunner.Pass(glslShader, toPixels, area, uv, image, color, glWrap(), false);
 	}
 
-	/** Paints with a canvas-sized image such that it lines up with the canvas, or returns null if nothing can be seen. */
-	private Shader inPlace(Image image) {
-		PMatrix2D inverse = deviceMatrix();
-		return inverse.invert() ? image.makeShader(FilterTileMode.CLAMP, FilterTileMode.CLAMP, SamplingMode.DEFAULT, toSkia(inverse)) : null;
+	private int glWrap() {
+		return textureWrap == REPEAT ? GL.GL_REPEAT : GL.GL_CLAMP_TO_EDGE;
 	}
 
-	private PMatrix2D deviceMatrix() {
-		PMatrix2D m = new PMatrix2D();
-		m.scale(pixelDensity);
-		m.apply(matrix);
-		return m;
-	}
-
-	private static Matrix33 toSkia(PMatrix2D m) {
-		return new Matrix33(m.m00, m.m01, m.m02, m.m10, m.m11, m.m12, 0, 0, 1);
-	}
-
-	/**
-	 * Runs the current shader over a rectangle, or the whole canvas if it is null.
-	 * Returns a canvas-sized image, or null if the rectangle can't be seen.
-	 *
-	 * @param uv texture coordinates of the left, top, right and bottom
-	 */
-	private Image runShader(Rect area, float[] uv, PImage img, int color, boolean opaque) {
-		PMatrix2D m = area == null ? new PMatrix2D() : deviceMatrix();
-		float x = 0, y = 0, w = pixelWidth, h = pixelHeight, marginX = 0, marginY = 0;
-		if (area != null) {
-			x = area.getLeft();
-			y = area.getTop();
-			w = Math.max(area.getWidth(), 1e-6f);
-			h = Math.max(area.getHeight(), 1e-6f);
-			// Go a little further, since pixels on the edge are partly covered
-			marginX = 2 / PApplet.mag(m.m00, m.m10);
-			marginY = 2 / PApplet.mag(m.m01, m.m11);
-			if (m.determinant() == 0 || Float.isInfinite(marginX) || Float.isInfinite(marginY)) {
-				return null;
-			}
+	/** The canvas as the last frame left it, which is kept from now on. */
+	Image previousFrame() {
+		keepPreviousFrame = true;
+		if (previousFrame == null) {
+			takePreviousFrame();
 		}
-		float[] corners = new float[4 * ShaderRunner.VERTEX_SIZE];
-		float left = pixelWidth, top = pixelHeight, right = 0, bottom = 0;
-		for (int i = 0; i < 4; i++) {
-			float px = i % 2 == 0 ? x - marginX : x + w + marginX, py = i / 2 == 0 ? y - marginY : y + h + marginY;
-			float dx = m.multX(px, py), dy = m.multY(px, py);
-			left = Math.min(left, dx);
-			right = Math.max(right, dx);
-			top = Math.min(top, dy);
-			bottom = Math.max(bottom, dy);
-			int o = i * ShaderRunner.VERTEX_SIZE;
-			corners[o] = 2 * dx / pixelWidth - 1;
-			corners[o + 1] = 1 - 2 * dy / pixelHeight;
-			corners[o + 3] = 1;
-			corners[o + 4] = (color >> 16 & 0xFF) / 255f;
-			corners[o + 5] = (color >> 8 & 0xFF) / 255f;
-			corners[o + 6] = (color & 0xFF) / 255f;
-			corners[o + 7] = (color >>> 24) / 255f;
-			corners[o + 8] = PApplet.map(px, x, x + w, uv[0], uv[2]);
-			corners[o + 9] = PApplet.map(py, y, y + h, uv[1], uv[3]);
-		}
-		int x1 = Math.max(0, PApplet.floor(left)), x2 = Math.min(pixelWidth, PApplet.ceil(right));
-		int y1 = Math.max(0, PApplet.floor(top)), y2 = Math.min(pixelHeight, PApplet.ceil(bottom));
-		if (x1 >= x2 || y1 >= y2) {
-			return null;
-		}
-		ShaderRunner runner = ((PSurfaceSkia) parent.getSurface()).getShaderRunner();
-		runner.prepare(glslShader);
-		Image previous = null;
-		if (runner.usesPreviousFrame(glslShader)) {
-			keepPreviousFrame = true;
-			if (previousFrame == null) {
-				takePreviousFrame();
-			}
-			previous = previousFrame;
-		}
-		try (Image snapshot = img == null ? null : snapshotOf(img)) {
-			return runner.run(glslShader, this, corners, new int[] { x1, pixelHeight - y2, x2 - x1, y2 - y1 }, img, snapshot, previous,
-					textureWrap == REPEAT ? GL.GL_REPEAT : GL.GL_CLAMP_TO_EDGE, opaque);
-		}
+		return previousFrame;
 	}
 
 	private void takePreviousFrame() {

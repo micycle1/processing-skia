@@ -1,5 +1,6 @@
 package com.github.micycle1.skia;
 
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -28,6 +29,8 @@ class PShaderSkia extends PShader {
 
 	private final String[] rawVertexSource, rawFragmentSource;
 	private DirectContext compiledFor;
+	/** Where uniforms and attributes are in the compiled program, or -1 for those it doesn't have. */
+	private final Map<String, Integer> uniforms = new HashMap<>(), attributes = new HashMap<>();
 
 	private PShaderSkia(PApplet parent, PGL pgl, String[] vertex, String[] fragment, int kind) {
 		this.parent = parent;
@@ -81,8 +84,18 @@ class PShaderSkia extends PShader {
 		if (compiledFor != context) {
 			glProgram = 0;
 			compiledFor = context;
+			uniforms.clear();
+			attributes.clear();
 		}
 		bind();
+	}
+
+	int uniform(String name) {
+		return uniforms.computeIfAbsent(name, n -> pgl.getUniformLocation(glProgram, n));
+	}
+
+	int attribute(String name) {
+		return attributes.computeIfAbsent(name, n -> pgl.getAttribLocation(glProgram, n));
 	}
 
 	@Override

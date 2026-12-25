@@ -257,12 +257,15 @@ public class PSurfaceSkia extends PSurfaceJOGL {
 
 	private void release() {
 		if (context != null) {
+			if (shaderRunner != null) {
+				shaderRunner.close();
+				shaderRunner = null;
+			}
 			releaseTarget();
 			offscreen.values().forEach(PSurfaceSkia::closeIfOpen);
 			offscreen.clear();
 			context.close();
 			context = null;
-			shaderRunner = null;
 		}
 	}
 

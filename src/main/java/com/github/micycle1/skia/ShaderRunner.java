@@ -21,16 +21,22 @@ import io.github.humbleui.skija.BlendMode;
 import io.github.humbleui.skija.ColorSpace;
 import io.github.humbleui.skija.ColorType;
 import io.github.humbleui.skija.DirectContext;
+import io.github.humbleui.skija.FilterTileMode;
 import io.github.humbleui.skija.FramebufferFormat;
 import io.github.humbleui.skija.GLTextureInfo;
 import io.github.humbleui.skija.Image;
+import io.github.humbleui.skija.Matrix33;
 import io.github.humbleui.skija.Paint;
 import io.github.humbleui.skija.RuntimeEffect;
+import io.github.humbleui.skija.SamplingMode;
 import io.github.humbleui.skija.Shader;
 import io.github.humbleui.skija.Surface;
 import io.github.humbleui.skija.SurfaceOrigin;
+import io.github.humbleui.types.Rect;
+import processing.core.PApplet;
 import processing.core.PGraphics;
 import processing.core.PImage;
+import processing.core.PMatrix2D;
 
 /**
  * Runs GLSL shaders with the OpenGL context that Skia draws with. A shader is run
@@ -38,6 +44,32 @@ import processing.core.PImage;
  * expected, and Skia then paints with that image.
  */
 class ShaderRunner {
+
+	/**
+	 * What to run a shader over, and with.
+	 *
+	 * @param matrix from the coordinates of the area to pixels
+	 * @param area   a rectangle, or null for the whole canvas
+	 * @param uv     texture coordinates of the area's left, top, right and bottom
+	 * @param image  the image being drawn, or null for a shape
+	 * @param color  the fill or tint
+	 * @param wrap   how to read images outside their edges, as an OpenGL constant
+	 * @param opaque whether to ignore the transparency of the result
+	 */
+	record Pass(PShaderSkia shader, PMatrix2D matrix, Rect area, float[] uv, PImage image, int color, int wrap, boolean opaque) {
+
+		Pass overWholeCanvas() {
+			return new Pass(shader, new PMatrix2D(), null, uv, image, color, wrap, opaque);
+		}
+	}
+
+	/** Vertices, and the pixels they cover as left, bottom, width and height from the lower left. */
+	private record Quad(float[] corners, int[] region) {
+	}
+
+	/** The last result that depended only on position, for any more shapes that would get the same. */
+	private record Shared(PShaderSkia shader, int version, int color, int width, int height, boolean complete, Image image) {
+	}
 
 	/** A texture for a shader to read. Skia's are stored bottom row first, as P2D's are, unlike images. */
 	private record Texture(int id, int width, int height, boolean bottomUp, boolean temporary) {
@@ -51,7 +83,7 @@ class ShaderRunner {
 	}
 
 	/** Four corners, each with x, y, z, w, r, g, b, a, u and v. */
-	static final int VERTEX_SIZE = 10;
+	private static final int VERTEX_SIZE = 10;
 
 	private static final float[] IDENTITY = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 
@@ -64,6 +96,7 @@ class ShaderRunner {
 	private final float maxAnisotropy;
 	private final Map<PImage, CachedTexture> imageTextures = new WeakHashMap<>();
 	private final List<Owned> owned = new ArrayList<>();
+	private Shared shared;
 	private final FloatBuffer vertices = Buffers.newDirectFloatBuffer(4 * VERTEX_SIZE);
 
 	ShaderRunner(DirectContext context) {
@@ -82,8 +115,16 @@ class ShaderRunner {
 		maxAnisotropy = max[0];
 	}
 
-	/** Compiles the shader, which some questions about it require. */
-	void prepare(PShaderSkia shader) {
+	/** Releases what Skia holds, before its context is closed. */
+	void close() {
+		if (shared != null) {
+			shared.image.close();
+			shared = null;
+		}
+	}
+
+	/** Compiles the shader if necessary. */
+	private void prepare(PShaderSkia shader) {
 		if (!shader.isCompiledFor(context)) {
 			shader.use(context);
 			shader.unbind();
@@ -92,30 +133,92 @@ class ShaderRunner {
 		}
 	}
 
-	boolean usesTexCoords(PShaderSkia shader) {
-		return gl.glGetAttribLocation(shader.glProgram, "texCoord") >= 0;
-	}
-
-	boolean usesPreviousFrame(PShaderSkia shader) {
-		return gl.glGetUniformLocation(shader.glProgram, "ppixels") >= 0;
-	}
-
 	/**
-	 * Runs a shader and returns the result, as large as the canvas.
-	 *
-	 * @param g        the canvas
-	 * @param corners  in clip space, as a triangle strip
-	 * @param region   left, bottom, width and height of the pixels needed, from the lower left
-	 * @param main     the image being drawn, or null
-	 * @param previous what the canvas looked like a frame ago, or null
-	 * @param opaque   whether to ignore the resulting transparency
+	 * Runs a shader for something about to be drawn, and returns the result as paint
+	 * that lines up with it, or null if it can't be seen.
 	 */
-	Image run(PShaderSkia shader, PGraphicsSkia g, float[] corners, int[] region, PImage main, Image mainSnapshot, Image previous,
-			int wrap, boolean opaque) {
+	Shader paint(PGraphicsSkia g, Pass pass) {
+		PShaderSkia shader = pass.shader;
+		prepare(shader);
+		if (pass.image != null || !shader.samplers.isEmpty() || shader.attribute("texCoord") >= 0 || shader.uniform("ppixels") >= 0) {
+			try (Image result = run(g, pass)) {
+				return result == null ? null : inPlace(result, pass.matrix);
+			}
+		}
+		boolean again = shared != null && shared.shader == shader && shared.version == shader.version && shared.color == pass.color
+				&& shared.width == g.pixelWidth && shared.height == g.pixelHeight;
+		if (!again || !shared.complete) {
+			// Once a second shape wants the same, do the whole canvas
+			Image result = run(g, again ? pass.overWholeCanvas() : pass);
+			if (result == null) {
+				return null;
+			}
+			close();
+			shared = new Shared(shader, shader.version, pass.color, g.pixelWidth, g.pixelHeight, again, result);
+		}
+		return inPlace(shared.image, pass.matrix);
+	}
+
+	/** Paint for a canvas-sized image that undoes the transformation, or null if that is impossible. */
+	private static Shader inPlace(Image image, PMatrix2D matrix) {
+		PMatrix2D m = new PMatrix2D(matrix);
+		return m.invert() ? image.makeShader(FilterTileMode.CLAMP, FilterTileMode.CLAMP, SamplingMode.DEFAULT,
+				new Matrix33(m.m00, m.m01, m.m02, m.m10, m.m11, m.m12, 0, 0, 1)) : null;
+	}
+
+	/** Places the area on a canvas of the given size, or returns null if it can't be seen. */
+	private static Quad place(Pass pass, int width, int height) {
+		PMatrix2D m = pass.matrix;
+		float x = 0, y = 0, w = width, h = height, marginX = 0, marginY = 0;
+		if (pass.area != null) {
+			x = pass.area.getLeft();
+			y = pass.area.getTop();
+			w = Math.max(pass.area.getWidth(), 1e-6f);
+			h = Math.max(pass.area.getHeight(), 1e-6f);
+			// Go a little further, since pixels on the edge are partly covered
+			marginX = 2 / PApplet.mag(m.m00, m.m10);
+			marginY = 2 / PApplet.mag(m.m01, m.m11);
+			if (m.determinant() == 0 || Float.isInfinite(marginX) || Float.isInfinite(marginY)) {
+				return null;
+			}
+		}
+		float[] corners = new float[4 * VERTEX_SIZE];
+		float left = width, top = height, right = 0, bottom = 0;
+		for (int i = 0; i < 4; i++) {
+			float px = i % 2 == 0 ? x - marginX : x + w + marginX, py = i / 2 == 0 ? y - marginY : y + h + marginY;
+			float dx = m.multX(px, py), dy = m.multY(px, py);
+			left = Math.min(left, dx);
+			right = Math.max(right, dx);
+			top = Math.min(top, dy);
+			bottom = Math.max(bottom, dy);
+			int o = i * VERTEX_SIZE;
+			corners[o] = 2 * dx / width - 1;
+			corners[o + 1] = 1 - 2 * dy / height;
+			corners[o + 3] = 1;
+			corners[o + 4] = (pass.color >> 16 & 0xFF) / 255f;
+			corners[o + 5] = (pass.color >> 8 & 0xFF) / 255f;
+			corners[o + 6] = (pass.color & 0xFF) / 255f;
+			corners[o + 7] = (pass.color >>> 24) / 255f;
+			corners[o + 8] = PApplet.map(px, x, x + w, pass.uv[0], pass.uv[2]);
+			corners[o + 9] = PApplet.map(py, y, y + h, pass.uv[1], pass.uv[3]);
+		}
+		int x1 = Math.max(0, PApplet.floor(left)), x2 = Math.min(width, PApplet.ceil(right));
+		int y1 = Math.max(0, PApplet.floor(top)), y2 = Math.min(height, PApplet.ceil(bottom));
+		return x1 >= x2 || y1 >= y2 ? null : new Quad(corners, new int[] { x1, height - y2, x2 - x1, y2 - y1 });
+	}
+
+	/** Runs a shader and returns the result, as large as the canvas, or null if the area can't be seen. */
+	Image run(PGraphicsSkia g, Pass pass) {
 		int w = g.pixelWidth, h = g.pixelHeight;
+		Quad quad = place(pass, w, h);
+		if (quad == null) {
+			return null;
+		}
+		PShaderSkia shader = pass.shader;
+		prepare(shader);
 		// Everything that needs Skia comes first, since it keeps track of the OpenGL state
-		Texture mainTexture = mainSnapshot != null ? fromSkia(mainSnapshot) : main != null ? fromImage(main, g) : null;
-		Texture previousTexture = previous == null ? null : fromSkia(previous);
+		Texture mainTexture = pass.image == null ? null : fromImage(pass.image, g);
+		Texture previousTexture = shader.uniform("ppixels") < 0 ? null : fromSkia(g.previousFrame());
 		List<Texture> textures = new ArrayList<>();
 		for (PImage image : shader.samplers.values()) {
 			textures.add(image == null ? null : fromImage(image, g));
@@ -132,11 +235,11 @@ class ShaderRunner {
 			gl.glDisable(GL2GL3.GL_FRAMEBUFFER_SRGB);
 		}
 		gl.glEnable(GL.GL_SCISSOR_TEST);
-		gl.glScissor(region[0], region[1], region[2], region[3]);
+		gl.glScissor(quad.region[0], quad.region[1], quad.region[2], quad.region[3]);
 		gl.glColorMask(true, true, true, true);
-		gl.glClearColor(0, 0, 0, opaque ? 1 : 0);
+		gl.glClearColor(0, 0, 0, pass.opaque ? 1 : 0);
 		gl.glClear(GL.GL_COLOR_BUFFER_BIT);
-		if (opaque) {
+		if (pass.opaque) {
 			gl.glDisable(GL.GL_BLEND);
 			gl.glColorMask(true, true, true, false);
 		} else {
@@ -148,56 +251,55 @@ class ShaderRunner {
 
 		gl.glBindVertexArray(vertexArray);
 		shader.use(context);
-		int program = shader.glProgram;
 		for (String name : new String[] { "transform", "transformMatrix", "modelview", "modelviewMatrix", "projection",
 				"projectionMatrix" }) {
-			setMatrix(program, name, IDENTITY);
+			setMatrix(shader, name, IDENTITY);
 		}
-		gl.glUniform2f(gl.glGetUniformLocation(program, "resolution"), w, h);
-		gl.glUniform4f(gl.glGetUniformLocation(program, "viewport"), 0, 0, w, h);
+		gl.glUniform2f(shader.uniform("resolution"), w, h);
+		gl.glUniform4f(shader.uniform("viewport"), 0, 0, w, h);
 
 		int unit = 0;
-		int location = gl.glGetUniformLocation(program, "texture");
+		int location = shader.uniform("texture");
 		if (location < 0) {
-			location = gl.glGetUniformLocation(program, "texMap");
+			location = shader.uniform("texMap");
 		}
 		if (mainTexture != null) {
-			bind(mainTexture, unit++, location, mainSnapshot != null ? GL.GL_CLAMP_TO_EDGE : wrap);
-			gl.glUniform2f(gl.glGetUniformLocation(program, "texOffset"), 1f / mainTexture.width, 1f / mainTexture.height);
+			bind(mainTexture, unit++, location, mainTexture.bottomUp ? GL.GL_CLAMP_TO_EDGE : pass.wrap);
+			gl.glUniform2f(shader.uniform("texOffset"), 1f / mainTexture.width, 1f / mainTexture.height);
 		}
 		float[] texMatrix = IDENTITY.clone();
 		if (mainTexture != null && mainTexture.bottomUp) {
 			texMatrix[5] = -1;
 			texMatrix[13] = 1;
 		}
-		setMatrix(program, "texMatrix", texMatrix);
+		setMatrix(shader, "texMatrix", texMatrix);
 		if (previousTexture != null) {
-			bind(previousTexture, unit++, gl.glGetUniformLocation(program, "ppixels"), GL.GL_CLAMP_TO_EDGE);
+			bind(previousTexture, unit++, shader.uniform("ppixels"), GL.GL_CLAMP_TO_EDGE);
 		}
 		int i = 0;
 		for (String name : shader.samplers.keySet()) {
 			Texture texture = textures.get(i++);
-			location = gl.glGetUniformLocation(program, name);
+			location = shader.uniform(name);
 			if (location < 0) {
 				PGraphics.showWarning("The shader doesn't have a uniform called \"" + name
 						+ "\" OR the uniform was removed during compilation because it was unused.");
 			} else if (texture != null) {
-				bind(texture, unit++, location, wrap);
+				bind(texture, unit++, location, pass.wrap);
 			}
 		}
 
 		gl.glBindBuffer(GL.GL_ARRAY_BUFFER, vertexBuffer);
 		vertices.clear();
-		vertices.put(corners).flip();
-		gl.glBufferData(GL.GL_ARRAY_BUFFER, corners.length * 4L, vertices, GL2ES2.GL_STREAM_DRAW);
-		setAttribute(program, "vertex", 4, 0);
-		setAttribute(program, "position", 4, 0);
-		setAttribute(program, "color", 4, 4);
-		setAttribute(program, "texCoord", 2, 8);
+		vertices.put(quad.corners).flip();
+		gl.glBufferData(GL.GL_ARRAY_BUFFER, quad.corners.length * 4L, vertices, GL2ES2.GL_STREAM_DRAW);
+		setAttribute(shader, "vertex", 4, 0);
+		setAttribute(shader, "position", 4, 0);
+		setAttribute(shader, "color", 4, 4);
+		setAttribute(shader, "texCoord", 2, 8);
 		gl.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4);
 
 		for (String name : new String[] { "vertex", "position", "color", "texCoord" }) {
-			int attribute = gl.glGetAttribLocation(program, name);
+			int attribute = shader.attribute(name);
 			if (attribute >= 0) {
 				gl.glDisableVertexAttribArray(attribute);
 			}
@@ -237,12 +339,12 @@ class ShaderRunner {
 		}
 	}
 
-	private void setMatrix(int program, String name, float[] matrix) {
-		gl.glUniformMatrix4fv(gl.glGetUniformLocation(program, name), 1, false, matrix, 0);
+	private void setMatrix(PShaderSkia shader, String name, float[] matrix) {
+		gl.glUniformMatrix4fv(shader.uniform(name), 1, false, matrix, 0);
 	}
 
-	private void setAttribute(int program, String name, int size, int offset) {
-		int location = gl.glGetAttribLocation(program, name);
+	private void setAttribute(PShaderSkia shader, String name, int size, int offset) {
+		int location = shader.attribute(name);
 		if (location >= 0) {
 			gl.glEnableVertexAttribArray(location);
 			gl.glVertexAttribPointer(location, size, GL.GL_FLOAT, false, VERTEX_SIZE * 4, offset * 4L);
