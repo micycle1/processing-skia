@@ -1,5 +1,6 @@
 import micycle.processingSkia.SkiaCanvas;
 import io.github.humbleui.skija.*;
+import io.github.humbleui.types.Point;
 
 Canvas canvas;
 Font font;
@@ -9,6 +10,9 @@ public void setup() {
   colorMode(HSB, 1, 1, 1);
   canvas = SkiaCanvas.getSkiaCanvas(this);
   Typeface face = FontMgr.getDefault().matchFamilyStyle("Tw Cen MT", FontStyle.NORMAL);
+  if (face == null) { // not installed
+    face = FontMgr.getDefault().matchFamilyStyle("Arial", FontStyle.NORMAL);
+  }
   font = new Font(face, 96);
 }
 
@@ -20,7 +24,7 @@ public void draw() {
   float radius = 300;
 
   canvas.drawCircle(width/2, height/2, radius-5, stroke);
-  var text = textOnPath("processing-skia", new Path().addCircle(width/2, height/2, radius), font, frameCount/300f);
+  var text = textOnPath("processing-skia", new PathBuilder().addCircle(width/2, height/2, radius).build(), font, frameCount/300f);
   canvas.drawTextBlob(text, 0, 0, textFill);
 }
 

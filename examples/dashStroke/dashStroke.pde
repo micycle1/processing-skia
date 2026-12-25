@@ -1,5 +1,6 @@
 import micycle.processingSkia.SkiaCanvas;
 import io.github.humbleui.skija.*;
+import io.github.humbleui.types.Point;
 
 Canvas canvas;
 Font font;

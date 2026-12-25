@@ -4,46 +4,64 @@
 
 **Skija** provides high-quality Java bindings for Skia.
 
-**processing-skia** does the backend work of setting Skija's render target to Processing, so you can easily use any Skija [bindings](https://github.com/JetBrains/skija/blob/master/docs/Getting%20Started.md) to draw into a Processing sketch.
+**processing-skia** brings Skia to Processing sketches, using Skija's [bindings](https://github.com/HumbleUI/Skija/blob/master/docs/Getting%20Started.md).
+
+It can be used in two ways: as a renderer in its own right, or to add Skia drawing to a `P2D` or `P3D` sketch.
 
 ## Requirements
-* Java 11+ (Processing 4)
-* A Processing sketch using either the `P2D` or `P3D` renderer.
+* Processing 4
+* Windows, macOS or Linux (so far tested only on Windows)
 
-## Download
-Download a .jar of *processing-skia* from [releases](https://github.com/micycle1/processing-skia/releases/).
+## Installation
+Unzip `skia.zip` into the `libraries` folder of your sketchbook and restart Processing. To build it from source, run `mvn package`, which creates `target/skia.zip`.
 
-## Example
-### Code
+## The Skia renderer
 
+```java
+import static micycle.processingSkia.Skia.*;
+
+void setup() {
+  size(800, 800, SKIA);
+}
+
+void draw() {
+  background(255);
+  ellipse(mouseX, mouseY, 50, 50);
+}
 ```
+
+Import it by typing the line above: *Sketch → Import Library* adds a plain `import micycle.processingSkia.*;`, with which the renderer is called `Skia.SKIA`.
+
+It supports the same drawing functions as the default renderer, and `createGraphics(w, h, SKIA)`. `g.getNative()` returns the Skija [`Canvas`](https://github.com/HumbleUI/Skija/), with the sketch's transformation applied, for blurs, gradients, path effects and so on. Call it again each frame and after changing the transformation.
+
+Not supported: 3D, `texture()` and `PShader`.
+
+As with the default renderer, strokes are offset by half a pixel so that thin lines are crisp. `hint(ENABLE_STROKE_PURE)` turns that off.
+
+## Skia inside P2D and P3D
+
+```java
 import micycle.processingSkia.SkiaCanvas;
-import org.jetbrains.skija.*;
+import io.github.humbleui.skija.*;
 
 Canvas skiaCanvas;
 
-@Override
-public void settings() {
-    size(800, 800, P2D);
+void setup() {
+  size(800, 800, P2D);
+  skiaCanvas = SkiaCanvas.getSkiaCanvas(this);
 }
 
-@Override
-public void setup() {
-    skiaCanvas = SkiaCanvas.getSkiaCanvas(this);
-}
-
-@Override
-public void draw() {
-    background(255);
-	
-    Paint fill = new Paint().setShader(Shader.makeLinearGradient(400, 300, 400, 500, new int[] {0xFFFFA500, 0xFF4CA387}));
-	
-    skiaCanvas.drawCircle(400, 400, 200, fill);
+void draw() {
+  background(255);
+  Paint fill = new Paint().setShader(Shader.makeLinearGradient(400, 300, 400, 500, new int[] {0xFFFFA500, 0xFF4CA387}));
+  skiaCanvas.drawCircle(400, 400, 200, fill);
 }
 ```
-### Result
+
+Skija has moved since version 1.0 of this library. In existing sketches, change `org.jetbrains.skija` to `io.github.humbleui.skija`, import `Point` and `Rect` from `io.github.humbleui.types`, and build paths with `PathBuilder`.
+
 <p align="center">
-<img src="resources/result_example.png" alt="Example" width="400"squares_examplesquares_example/></a><br></p>
+<img src="resources/result_example.png" alt="Example" width="400"/></p>
 
 ## More examples
 
@@ -61,6 +79,3 @@ A number of example Processing sketches are provided in [examples](https://githu
     <td valign="top" width = 33%><img src="resources/squares_example.gif"></td>
   </tr>
 </table>
-
-## Further Work
-Further work would wrap the Skija library itself, creating Processing-like bindings around Skija's API (a `PGraphicsSkia`) leading to the possibility of a dedicated Skia-based renderer in Processing.
