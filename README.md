@@ -1,3 +1,5 @@
+[![](https://jitpack.io/v/micycle1/processing-skia.svg)](https://jitpack.io/#micycle1/processing-skia)
+
 # processing-skia
 
 **Skia** is an open source 2D graphics library which provides common APIs that work across a variety of hardware and software platforms.
