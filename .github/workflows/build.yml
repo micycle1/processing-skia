@@ -44,10 +44,25 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y xvfb libgl1 libegl1 libgl1-mesa-dri libxcursor1 libxi6 libxinerama1 libxrandr2 libxrender1 libxtst6 libxxf86vm1 fonts-liberation fonts-noto-cjk
 
-      # Windows runners only have OpenGL 1.1
+      # Windows runners only have OpenGL 1.1. Mesa replaces the system's own DLL, as that
+      # is where Skia looks for it.
       - name: Install OpenGL (Windows)
         if: runner.os == 'Windows'
-        uses: ssciwr/setup-mesa-dist-win@2dfeaebfa514f74c2b8cd8d27108c31486d33e72 # v3.0.0
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        env:
+          VERSION: 26.3.3
+          SHA256: 13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c
+        run: |
+          $file = "mesa3d-$env:VERSION-release-msvc.7z"
+          Invoke-WebRequest "https://github.com/pal1000/mesa-dist-win/releases/download/$env:VERSION/$file" -OutFile $file
+          if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $env:SHA256) { throw "Unexpected checksum for $file" }
+          7z e $file -omesa x64/opengl32.dll x64/libgallium_wgl.dll
+          $system = "$env:windir\System32"
+          takeown /f "$system\opengl32.dll"
+          icacls "$system\opengl32.dll" /grant "Administrators:F"
+          Rename-Item "$system\opengl32.dll" opengl32-original.dll
+          Copy-Item mesa\opengl32.dll, mesa\libgallium_wgl.dll $system
 
       - name: Build and test
         run: mvn -B package
@@ -69,7 +84,10 @@ jobs:
           run=()
           if [ "$RUNNER_OS" = Linux ]; then run=(xvfb-run -a -s "-screen 0 1280x1024x24"); fi
           classpath="target/test-classes${SEPARATOR}target/skia/library/*${SEPARATOR}target/processing/*"
-          ${run[@]+"${run[@]}"} java -cp "$classpath" com.github.micycle1.skia.RuntimeCheck target/sketch
+          # Has JOGL call Mesa's DLL directly, rather than through Windows
+          options=()
+          if [ "$RUNNER_OS" = Windows ]; then options=(-Djogl.windows.useWGLVersionOf5WGLGDIFuncSet=true); fi
+          ${run[@]+"${run[@]}"} java ${options[@]+"${options[@]}"} -cp "$classpath" com.github.micycle1.skia.RuntimeCheck target/sketch
 
       - name: Upload sketch output and test reports
         if: always()
