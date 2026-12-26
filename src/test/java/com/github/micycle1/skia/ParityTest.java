@@ -468,6 +468,10 @@ public class ParityTest {
 	}
 
 	private static PFont sketchFont(PGraphics g, String name, float size) {
+		if (PApplet.platform == LINUX) {
+			// Java and Skia substitute different fonts for ones that aren't installed
+			name = name.equals("Arial") ? "Liberation Sans" : name.equals("Georgia") ? "Liberation Serif" : "Liberation Mono";
+		}
 		return new PFont(new java.awt.Font(name, java.awt.Font.PLAIN, (int) size), true);
 	}
 

@@ -1,0 +1,93 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false # show the result for every platform
+      matrix:
+        # OpenGL isn't reliable on GitHub's arm64 Macs, so this uses an Intel one
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: maven
+
+      # The tests need fonts, including one with Chinese characters. The sketch needs a
+      # display and OpenGL, which Mesa provides in software.
+      - name: Install display, OpenGL and fonts (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgl1 libegl1 libgl1-mesa-dri libxcursor1 libxi6 libxinerama1 libxrandr2 libxrender1 libxtst6 libxxf86vm1 fonts-liberation fonts-noto-cjk
+
+      # Windows runners only have OpenGL 1.1
+      - name: Install OpenGL (Windows)
+        if: runner.os == 'Windows'
+        uses: ssciwr/setup-mesa-dist-win@2dfeaebfa514f74c2b8cd8d27108c31486d33e72 # v3.0.0
+
+      - name: Build and test
+        run: mvn -B package
+
+      # Uses the library as packaged for Processing, to check that nothing is missing from it
+      - name: Prepare sketch
+        run: |
+          mvn -B -q org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies -DincludeGroupIds=org.processing,org.jogamp.jogl,org.jogamp.gluegen -DoutputDirectory=target/processing
+          (cd target && jar xf skia.zip)
+          mkdir -p target/sketch
+
+      - name: Run sketch
+        timeout-minutes: 3
+        env:
+          SEPARATOR: ${{ runner.os == 'Windows' && ';' || ':' }}
+          LIBGL_ALWAYS_SOFTWARE: 1
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          run=()
+          if [ "$RUNNER_OS" = Linux ]; then run=(xvfb-run -a -s "-screen 0 1280x1024x24"); fi
+          classpath="target/test-classes${SEPARATOR}target/skia/library/*${SEPARATOR}target/processing/*"
+          ${run[@]+"${run[@]}"} java -cp "$classpath" com.github.micycle1.skia.RuntimeCheck target/sketch
+
+      - name: Upload sketch output and test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: results-${{ matrix.os }}
+          path: |
+            target/sketch
+            target/parity
+            target/surefire-reports
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # The library is the same whichever platform builds it
+      - name: Upload library
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: skia
+          path: target/skia.zip
+          retention-days: 7
