@@ -4,7 +4,6 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-import com.jogamp.common.util.VersionNumber;
 import com.jogamp.opengl.GLContext;
 
 import io.github.humbleui.skija.DirectContext;
@@ -102,9 +101,10 @@ class PShaderSkia extends PShader {
 	protected void create() {
 		// As PJOGL does when it loads a shader, which isn't accessible from here
 		GLContext gl = GLContext.getCurrent();
-		VersionNumber number = gl.getGLSLVersionNumber();
-		int glsl = number.getMajor() * 100 + number.getMinor();
-		String suffix = gl.isGLESProfile() && number.getMajor() > 1 ? " es" : "";
+		// Such as "#version 460 core". JOGL 2.6 changed the type that getGLSLVersionNumber()
+		// returns, so calling that would only work with the versions before or after.
+		int glsl = Integer.parseInt(gl.getGLSLVersionString().replaceAll("\\D", ""));
+		String suffix = gl.isGLESProfile() && glsl >= 200 ? " es" : "";
 		vertexShaderSource = Preprocessor.vertex(rawVertexSource, glsl, suffix);
 		fragmentShaderSource = Preprocessor.fragment(rawFragmentSource, glsl, suffix);
 		glProgram = pgl.createProgram();
