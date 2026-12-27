@@ -96,6 +96,13 @@ public class InputCheck extends PApplet {
 			w.drag(150, 120);
 			w.release(150, 120);
 		}, "mouse MOVE 100,100 0 0", "mouse PRESS 100,100 37 1", "mouse DRAG 150,120 37 0", "mouse RELEASE 150,120 37 1");
+		failures += expect("drag after another button", () -> {
+			w.press(100, 100);
+			w.rightClick();
+			w.drag(150, 120);
+			w.release(150, 120);
+		}, "mouse MOVE 100,100 0 0", "mouse PRESS 100,100 37 1", "mouse PRESS 100,100 39 1", "mouse RELEASE 100,100 39 1",
+				"mouse CLICK 100,100 39 1", "mouse DRAG 150,120 37 0", "mouse RELEASE 150,120 37 1");
 		failures += expect("wheel", () -> w.wheelUp(150, 120), "mouse WHEEL 150,120 0 -1");
 		System.out.println((wrongThread ? "FAIL  " : "ok    ") + "events are on the animation thread");
 		System.out.println("FAILURES " + (failures + (wrongThread ? 1 : 0)));

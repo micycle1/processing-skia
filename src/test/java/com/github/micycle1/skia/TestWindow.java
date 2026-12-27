@@ -30,7 +30,8 @@ import processing.core.PSurface;
  */
 final class TestWindow {
 
-	private static final int KEY_DOWN = 0x100, KEY_UP = 0x101, MOUSE_MOVE = 0x200, LEFT_DOWN = 0x201, LEFT_UP = 0x202, WHEEL = 0x20A;
+	private static final int KEY_DOWN = 0x100, KEY_UP = 0x101, MOUSE_MOVE = 0x200, LEFT_DOWN = 0x201, LEFT_UP = 0x202, RIGHT_DOWN = 0x204,
+			RIGHT_UP = 0x205, WHEEL = 0x20A;
 
 	private final PSurface surface;
 
@@ -132,6 +133,12 @@ final class TestWindow {
 
 	void release(int x, int y) {
 		send(LEFT_UP, 0, y << 16 | x);
+	}
+
+	/** Presses and releases the right button, wherever the mouse is. */
+	void rightClick() {
+		send(RIGHT_DOWN, 2, 0);
+		send(RIGHT_UP, 0, 0);
 	}
 
 	/** Turns the wheel one step away from the user. */

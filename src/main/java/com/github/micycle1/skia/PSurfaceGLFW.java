@@ -12,7 +12,9 @@ import java.io.File;
 import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -61,10 +63,13 @@ public class PSurfaceGLFW extends PSurfaceNone implements SkiaWindow {
 	private int density;
 	/** The screen that the sketch is on, or all of them if it spans them, in pixels. */
 	private Rectangle screen;
+	/** The monitor that the sketch is on, or the primary one if it spans them. */
+	private long monitor;
+	private volatile int refreshRate;
 
 	/** What to do on the animation thread: events, mostly. */
 	private final LinkedBlockingQueue<Runnable> inbox = new LinkedBlockingQueue<>();
-	private volatile boolean vsync = true;
+	private volatile float frameRate = 60;
 	private volatile boolean hasOwnIcon;
 
 	/**
@@ -121,7 +126,7 @@ public class PSurfaceGLFW extends PSurfaceNone implements SkiaWindow {
 
 	/** Makes the window, still hidden, and returns its size in pixels. */
 	private int[] createWindow() {
-		screen = findScreen(sketch.sketchDisplay());
+		findScreen(sketch.sketchDisplay());
 		boolean full = sketch.sketchFullScreen() || sketch.sketchDisplay() == PConstants.SPAN;
 		int width = full ? screen.width : sketch.sketchWidth() * density;
 		if (full) {
@@ -133,6 +138,7 @@ public class PSurfaceGLFW extends PSurfaceNone implements SkiaWindow {
 			glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
 			glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
 			glfwWindowHint(GLFW_DECORATED, full ? GLFW_FALSE : GLFW_TRUE);
+			glfwWindowHint(GLFW_AUTO_ICONIFY, GLFW_FALSE); // or it would go when another screen is used
 			glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, version[0]);
 			glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, version[1]);
 			glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
@@ -149,10 +155,22 @@ public class PSurfaceGLFW extends PSurfaceNone implements SkiaWindow {
 					+ PROPERTY + "=jogl");
 		}
 		if (full) {
-			glfwSetWindowPos(window, screen.x, screen.y);
+			fillScreen();
 		}
 		listen();
 		return size();
+	}
+
+	/** Covers the screen, or all of them if the sketch spans them. The window must be undecorated. */
+	private void fillScreen() {
+		if (PApplet.platform == PConstants.LINUX && sketch.sketchDisplay() != PConstants.SPAN) {
+			// Has the desktop hide its panels, which could be on top otherwise. Asking for the
+			// monitor's current mode leaves its resolution alone.
+			glfwSetWindowMonitor(window, monitor, 0, 0, screen.width, screen.height, refreshRate);
+		} else {
+			glfwSetWindowPos(window, screen.x, screen.y);
+			glfwSetWindowSize(window, screen.width, screen.height + offscreenRows);
+		}
 	}
 
 	private void setOffscreenRows() {
@@ -166,19 +184,23 @@ public class PSurfaceGLFW extends PSurfaceNone implements SkiaWindow {
 		return new int[] { width[0], height[0] - offscreenRows };
 	}
 
-	/** The bounds in pixels of a display, which is numbered from 1 as in Processing's preferences. */
-	private static Rectangle findScreen(int display) {
+	/** Sets the screen and monitor for a display, which is numbered from 1 as in Processing's preferences. */
+	private void findScreen(int display) {
 		PointerBuffer monitors = glfwGetMonitors();
 		if (monitors == null) {
 			throw new RuntimeException("There is no screen");
 		}
+		monitor = findMonitor(monitors, display);
+		screen = bounds(monitor);
+		refreshRate = glfwGetVideoMode(monitor).refreshRate();
 		if (display == PConstants.SPAN) {
-			Rectangle all = bounds(monitors.get(0));
-			for (int i = 1; i < monitors.limit(); i++) {
-				all = all.union(bounds(monitors.get(i)));
+			for (int i = 0; i < monitors.limit(); i++) {
+				screen = screen.union(bounds(monitors.get(i)));
 			}
-			return all;
 		}
+	}
+
+	private static long findMonitor(PointerBuffer monitors, int display) {
 		if (display > 0) {
 			// Displays are numbered in Java's order, which isn't the same as GLFW's
 			GraphicsDevice[] devices = GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices();
@@ -186,15 +208,14 @@ public class PSurfaceGLFW extends PSurfaceNone implements SkiaWindow {
 				Rectangle device = devices[display - 1].getDefaultConfiguration().getBounds();
 				double scale = devices[display - 1].getDefaultConfiguration().getDefaultTransform().getScaleX();
 				for (int i = 0; i < monitors.limit(); i++) {
-					Rectangle monitor = bounds(monitors.get(i));
-					if (monitor.contains(device.x * scale + 10, device.y * scale + 10)) {
-						return monitor;
+					if (bounds(monitors.get(i)).contains(device.x * scale + 10, device.y * scale + 10)) {
+						return monitors.get(i);
 					}
 				}
 			}
 			System.err.println("Display " + display + " does not exist, using the default display instead.");
 		}
-		return bounds(monitors.get(0)); // the primary one
+		return monitors.get(0); // the primary one
 	}
 
 	private static Rectangle bounds(long monitor) {
@@ -238,8 +259,7 @@ public class PSurfaceGLFW extends PSurfaceNone implements SkiaWindow {
 		setOffscreenRows();
 		later(() -> {
 			glfwSetWindowAttrib(window, GLFW_DECORATED, GLFW_FALSE);
-			glfwSetWindowPos(window, screen.x, screen.y);
-			glfwSetWindowSize(window, screen.width, screen.height + offscreenRows);
+			fillScreen();
 		});
 	}
 
@@ -300,7 +320,11 @@ public class PSurfaceGLFW extends PSurfaceNone implements SkiaWindow {
 			graphics.setSize(w, h);
 			later(() -> {
 				offscreenRows = 0;
-				glfwSetWindowSize(window, w * density, h * density);
+				if (glfwGetWindowMonitor(window) == NULL) {
+					glfwSetWindowSize(window, w * density, h * density);
+				} else { // leave full screen, or this would change the monitor's resolution
+					glfwSetWindowMonitor(window, NULL, screen.x, screen.y, w * density, h * density, GLFW_DONT_CARE);
+				}
 			});
 		}
 	}
@@ -373,7 +397,7 @@ public class PSurfaceGLFW extends PSurfaceNone implements SkiaWindow {
 	@Override
 	public void setFrameRate(float fps) {
 		super.setFrameRate(fps);
-		vsync = fps <= 60;
+		frameRate = fps;
 	}
 
 	@Override
@@ -392,12 +416,12 @@ public class PSurfaceGLFW extends PSurfaceNone implements SkiaWindow {
 		clearWindow();
 		sketch.start();
 
-		boolean vsyncIsOn = true;
-		glfwSwapInterval(1);
+		boolean vsyncIsOn = false;
 		long next = System.nanoTime();
 		while (Thread.currentThread() == thread && !sketch.finished) {
-			if (vsync != vsyncIsOn) {
-				vsyncIsOn = vsync;
+			// Not until setup() has chosen the frame rate, as some drivers can't turn it off again
+			if (sketch.frameCount > 0 && vsyncIsOn != wantsVsync()) {
+				vsyncIsOn = !vsyncIsOn;
 				glfwSwapInterval(vsyncIsOn ? 1 : 0);
 			}
 			if (!paused) {
@@ -427,6 +451,14 @@ public class PSurfaceGLFW extends PSurfaceNone implements SkiaWindow {
 		if (sketch.exitCalled()) {
 			sketch.exitActual();
 		}
+	}
+
+	/**
+	 * Whether to wait for the screen, which prevents tearing. Sketches of up to 60 fps
+	 * always do, even if that slows them, but faster ones only if the screen can keep up.
+	 */
+	private boolean wantsVsync() {
+		return frameRate <= Math.max(60, refreshRate + 1); // as 143.9 Hz may be given as 143
 	}
 
 	GpuTarget createGpu() {
@@ -462,7 +494,9 @@ public class PSurfaceGLFW extends PSurfaceNone implements SkiaWindow {
 
 	// EVENTS
 
-	private int buttonsDown, button;
+	/** The buttons that are held, in the order they were pressed. */
+	private final List<Integer> buttonsDown = new ArrayList<>();
+	private int lastPressed;
 	private int mouseX, mouseY, pressX, pressY;
 	private int clickCount;
 	private long pressMillis;
@@ -520,10 +554,14 @@ public class PSurfaceGLFW extends PSurfaceNone implements SkiaWindow {
 	private void onMouseMove(double x, double y) {
 		mouseX = (int) Math.floor(x);
 		mouseY = (int) Math.floor(y);
-		if (buttonsDown != 0 && Math.max(Math.abs(mouseX - pressX), Math.abs(mouseY - pressY)) > CLICK_DISTANCE * density) {
+		if (!buttonsDown.isEmpty() && Math.max(Math.abs(mouseX - pressX), Math.abs(mouseY - pressY)) > CLICK_DISTANCE * density) {
 			moved = true;
 		}
-		postMouse(buttonsDown == 0 ? MouseEvent.MOVE : MouseEvent.DRAG, buttonsDown == 0 ? 0 : button, 0, modifiersDown());
+		if (buttonsDown.isEmpty()) {
+			postMouse(MouseEvent.MOVE, 0, 0, modifiersDown());
+		} else {
+			postMouse(MouseEvent.DRAG, buttonsDown.get(buttonsDown.size() - 1), 0, modifiersDown());
+		}
 	}
 
 	private void onMouseButton(int glfwButton, int action, int modifiers) {
@@ -536,18 +574,18 @@ public class PSurfaceGLFW extends PSurfaceNone implements SkiaWindow {
 		}
 		if (action == GLFW_PRESS) {
 			long now = System.currentTimeMillis();
-			boolean again = b == button && !moved && now - pressMillis < DOUBLE_CLICK_MILLIS
+			boolean again = b == lastPressed && !moved && now - pressMillis < DOUBLE_CLICK_MILLIS
 					&& Math.max(Math.abs(mouseX - pressX), Math.abs(mouseY - pressY)) <= CLICK_DISTANCE * density;
 			clickCount = again ? clickCount + 1 : 1;
 			pressMillis = now;
 			pressX = mouseX;
 			pressY = mouseY;
 			moved = false;
-			button = b;
-			buttonsDown |= 1 << glfwButton;
+			lastPressed = b;
+			buttonsDown.add(b);
 			postMouse(MouseEvent.PRESS, b, clickCount, modifiers);
 		} else {
-			buttonsDown &= ~(1 << glfwButton);
+			buttonsDown.remove((Integer) b);
 			postMouse(MouseEvent.RELEASE, b, clickCount, modifiers);
 			if (!moved) {
 				postMouse(MouseEvent.CLICK, b, clickCount, modifiers);
