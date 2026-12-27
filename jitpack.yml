@@ -1,0 +1,3 @@
+# JitPack builds with Java 8 unless told otherwise
+jdk:
+  - openjdk17
