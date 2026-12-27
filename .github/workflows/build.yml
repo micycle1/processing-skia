@@ -75,7 +75,7 @@ jobs:
           mkdir -p target/sketch
 
       - name: Run sketch
-        timeout-minutes: 3
+        timeout-minutes: 5
         env:
           SEPARATOR: ${{ runner.os == 'Windows' && ';' || ':' }}
           LIBGL_ALWAYS_SOFTWARE: 1
@@ -87,7 +87,13 @@ jobs:
           # Has JOGL call Mesa's DLL directly, rather than through Windows
           options=()
           if [ "$RUNNER_OS" = Windows ]; then options=(-Djogl.windows.useWGLVersionOf5WGLGDIFuncSet=true); fi
-          ${run[@]+"${run[@]}"} java ${options[@]+"${options[@]}"} -cp "$classpath" com.github.micycle1.skia.RuntimeCheck target/sketch
+          check() {
+            mkdir -p "$1"
+            ${run[@]+"${run[@]}"} java "${@:2}" ${options[@]+"${options[@]}"} -cp "$classpath" com.github.micycle1.skia.RuntimeCheck "$1"
+          }
+          check target/sketch/default
+          # Elsewhere the default is GLFW, so check the window it falls back to as well
+          if [ "$RUNNER_OS" != macOS ]; then check target/sketch/jogl -Dskia.window=jogl; fi
 
       - name: Upload sketch output and test reports
         if: always()

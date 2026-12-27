@@ -1,19 +1,16 @@
 package com.github.micycle1.skia;
 
+import static org.lwjgl.opengl.GL33C.*;
+
 import java.lang.ref.WeakReference;
-import java.nio.FloatBuffer;
-import java.nio.IntBuffer;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 
-import com.jogamp.common.nio.Buffers;
-import com.jogamp.opengl.GL;
-import com.jogamp.opengl.GL2ES2;
-import com.jogamp.opengl.GL2ES3;
-import com.jogamp.opengl.GL2GL3;
-import com.jogamp.opengl.GLContext;
+import org.lwjgl.opengl.EXTTextureFilterAnisotropic;
+import org.lwjgl.opengl.GLCapabilities;
 
 import io.github.humbleui.skija.BackendRenderTarget;
 import io.github.humbleui.skija.BackendTexture;
@@ -90,29 +87,22 @@ class ShaderRunner {
 	private static RuntimeEffect unpremultiply;
 
 	private final DirectContext context;
-	private final GL2ES3 gl;
-	private final int[] id = new int[1];
+	private final boolean hasSamplers;
 	private final int vertexArray, vertexBuffer, framebuffer;
 	private final float maxAnisotropy;
 	private final Map<PImage, CachedTexture> imageTextures = new WeakHashMap<>();
 	private final List<Owned> owned = new ArrayList<>();
 	private Shared shared;
-	private final FloatBuffer vertices = Buffers.newDirectFloatBuffer(4 * VERTEX_SIZE);
 
-	ShaderRunner(DirectContext context) {
+	ShaderRunner(DirectContext context, GLCapabilities functions) {
 		this.context = context;
-		gl = GLContext.getCurrentGL().getGL2ES3();
-		gl.glGenVertexArrays(1, id, 0);
-		vertexArray = id[0];
-		gl.glGenBuffers(1, id, 0);
-		vertexBuffer = id[0];
-		gl.glGenFramebuffers(1, id, 0);
-		framebuffer = id[0];
-		float[] max = { 1 };
-		if (gl.isExtensionAvailable("GL_EXT_texture_filter_anisotropic")) {
-			gl.glGetFloatv(GL.GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, max, 0);
-		}
-		maxAnisotropy = max[0];
+		hasSamplers = functions.OpenGL33 || functions.GL_ARB_sampler_objects;
+		vertexArray = glGenVertexArrays();
+		vertexBuffer = glGenBuffers();
+		framebuffer = glGenFramebuffers();
+		maxAnisotropy = functions.GL_EXT_texture_filter_anisotropic
+				? glGetFloat(EXTTextureFilterAnisotropic.GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT)
+				: 1;
 	}
 
 	/** Releases what Skia holds, before its context is closed. */
@@ -225,38 +215,36 @@ class ShaderRunner {
 		}
 
 		int result = createTexture(w, h, null);
-		gl.glBindFramebuffer(GL.GL_FRAMEBUFFER, framebuffer);
-		gl.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, result, 0);
-		gl.glViewport(0, 0, w, h);
-		gl.glDisable(GL.GL_STENCIL_TEST);
-		gl.glDisable(GL.GL_DEPTH_TEST);
-		gl.glDisable(GL.GL_CULL_FACE);
-		if (gl.isGL2GL3()) {
-			gl.glDisable(GL2GL3.GL_FRAMEBUFFER_SRGB);
-		}
-		gl.glEnable(GL.GL_SCISSOR_TEST);
-		gl.glScissor(quad.region[0], quad.region[1], quad.region[2], quad.region[3]);
-		gl.glColorMask(true, true, true, true);
-		gl.glClearColor(0, 0, 0, pass.opaque ? 1 : 0);
-		gl.glClear(GL.GL_COLOR_BUFFER_BIT);
+		glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, result, 0);
+		glViewport(0, 0, w, h);
+		glDisable(GL_STENCIL_TEST);
+		glDisable(GL_DEPTH_TEST);
+		glDisable(GL_CULL_FACE);
+		glDisable(GL_FRAMEBUFFER_SRGB);
+		glEnable(GL_SCISSOR_TEST);
+		glScissor(quad.region[0], quad.region[1], quad.region[2], quad.region[3]);
+		glColorMask(true, true, true, true);
+		glClearColor(0, 0, 0, pass.opaque ? 1 : 0);
+		glClear(GL_COLOR_BUFFER_BIT);
 		if (pass.opaque) {
-			gl.glDisable(GL.GL_BLEND);
-			gl.glColorMask(true, true, true, false);
+			glDisable(GL_BLEND);
+			glColorMask(true, true, true, false);
 		} else {
 			// Shaders give colors that aren't multiplied by their alpha, but Skia wants them to be
-			gl.glEnable(GL.GL_BLEND);
-			gl.glBlendEquation(GL.GL_FUNC_ADD);
-			gl.glBlendFuncSeparate(GL.GL_SRC_ALPHA, GL.GL_ZERO, GL.GL_ONE, GL.GL_ZERO);
+			glEnable(GL_BLEND);
+			glBlendEquation(GL_FUNC_ADD);
+			glBlendFuncSeparate(GL_SRC_ALPHA, GL_ZERO, GL_ONE, GL_ZERO);
 		}
 
-		gl.glBindVertexArray(vertexArray);
+		glBindVertexArray(vertexArray);
 		shader.use(context);
 		for (String name : new String[] { "transform", "transformMatrix", "modelview", "modelviewMatrix", "projection",
 				"projectionMatrix" }) {
 			setMatrix(shader, name, IDENTITY);
 		}
-		gl.glUniform2f(shader.uniform("resolution"), w, h);
-		gl.glUniform4f(shader.uniform("viewport"), 0, 0, w, h);
+		glUniform2f(shader.uniform("resolution"), w, h);
+		glUniform4f(shader.uniform("viewport"), 0, 0, w, h);
 
 		int unit = 0;
 		int location = shader.uniform("texture");
@@ -264,8 +252,8 @@ class ShaderRunner {
 			location = shader.uniform("texMap");
 		}
 		if (mainTexture != null) {
-			bind(mainTexture, unit++, location, mainTexture.bottomUp ? GL.GL_CLAMP_TO_EDGE : pass.wrap);
-			gl.glUniform2f(shader.uniform("texOffset"), 1f / mainTexture.width, 1f / mainTexture.height);
+			bind(mainTexture, unit++, location, mainTexture.bottomUp ? GL_CLAMP_TO_EDGE : pass.wrap);
+			glUniform2f(shader.uniform("texOffset"), 1f / mainTexture.width, 1f / mainTexture.height);
 		}
 		float[] texMatrix = IDENTITY.clone();
 		if (mainTexture != null && mainTexture.bottomUp) {
@@ -274,7 +262,7 @@ class ShaderRunner {
 		}
 		setMatrix(shader, "texMatrix", texMatrix);
 		if (previousTexture != null) {
-			bind(previousTexture, unit++, shader.uniform("ppixels"), GL.GL_CLAMP_TO_EDGE);
+			bind(previousTexture, unit++, shader.uniform("ppixels"), GL_CLAMP_TO_EDGE);
 		}
 		int i = 0;
 		for (String name : shader.samplers.keySet()) {
@@ -288,35 +276,33 @@ class ShaderRunner {
 			}
 		}
 
-		gl.glBindBuffer(GL.GL_ARRAY_BUFFER, vertexBuffer);
-		vertices.clear();
-		vertices.put(quad.corners).flip();
-		gl.glBufferData(GL.GL_ARRAY_BUFFER, quad.corners.length * 4L, vertices, GL2ES2.GL_STREAM_DRAW);
+		glBindBuffer(GL_ARRAY_BUFFER, vertexBuffer);
+		glBufferData(GL_ARRAY_BUFFER, quad.corners, GL_STREAM_DRAW);
 		setAttribute(shader, "vertex", 4, 0);
 		setAttribute(shader, "position", 4, 0);
 		setAttribute(shader, "color", 4, 4);
 		setAttribute(shader, "texCoord", 2, 8);
-		gl.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4);
+		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
 		for (String name : new String[] { "vertex", "position", "color", "texCoord" }) {
 			int attribute = shader.attribute(name);
 			if (attribute >= 0) {
-				gl.glDisableVertexAttribArray(attribute);
+				glDisableVertexAttribArray(attribute);
 			}
 		}
 		shader.unbind();
-		gl.glBindVertexArray(0);
-		gl.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, 0, 0);
+		glBindVertexArray(0);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
 		textures.add(mainTexture);
 		textures.add(previousTexture);
 		for (Texture texture : textures) {
 			if (texture != null && texture.temporary) {
-				deleteTexture(texture.id);
+				glDeleteTextures(texture.id);
 			}
 		}
 		context.resetGLAll();
 		return Image.adoptTextureFrom(context,
-				BackendTexture.makeGL(w, h, false, new GLTextureInfo(GL.GL_TEXTURE_2D, result, GL.GL_RGBA8)), SurfaceOrigin.BOTTOM_LEFT,
+				BackendTexture.makeGL(w, h, false, new GLTextureInfo(GL_TEXTURE_2D, result, GL_RGBA8)), SurfaceOrigin.BOTTOM_LEFT,
 				ColorType.RGBA_8888);
 	}
 
@@ -327,10 +313,10 @@ class ShaderRunner {
 				return false;
 			}
 			if (o.texture != 0) {
-				deleteTexture(o.texture);
+				glDeleteTextures(o.texture);
 			}
 			if (o.program != 0) {
-				gl.glDeleteProgram(o.program);
+				glDeleteProgram(o.program);
 			}
 			return true;
 		});
@@ -340,57 +326,51 @@ class ShaderRunner {
 	}
 
 	private void setMatrix(PShaderSkia shader, String name, float[] matrix) {
-		gl.glUniformMatrix4fv(shader.uniform(name), 1, false, matrix, 0);
+		glUniformMatrix4fv(shader.uniform(name), false, matrix);
 	}
 
 	private void setAttribute(PShaderSkia shader, String name, int size, int offset) {
 		int location = shader.attribute(name);
 		if (location >= 0) {
-			gl.glEnableVertexAttribArray(location);
-			gl.glVertexAttribPointer(location, size, GL.GL_FLOAT, false, VERTEX_SIZE * 4, offset * 4L);
+			glEnableVertexAttribArray(location);
+			glVertexAttribPointer(location, size, GL_FLOAT, false, VERTEX_SIZE * 4, offset * 4L);
 		}
 	}
 
 	private void bind(Texture texture, int unit, int location, int wrap) {
-		gl.glActiveTexture(GL.GL_TEXTURE0 + unit);
-		gl.glBindTexture(GL.GL_TEXTURE_2D, texture.id);
-		if (gl.isGL3ES3()) {
-			gl.getGL3ES3().glBindSampler(unit, 0); // Skia's would override the settings below
+		glActiveTexture(GL_TEXTURE0 + unit);
+		glBindTexture(GL_TEXTURE_2D, texture.id);
+		if (hasSamplers) {
+			glBindSampler(unit, 0); // Skia's would override the settings below
 		}
-		gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, wrap);
-		gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, wrap);
-		gl.glUniform1i(location, unit);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+		glUniform1i(location, unit);
 	}
 
-	private void deleteTexture(int texture) {
-		id[0] = texture;
-		gl.glDeleteTextures(1, id, 0);
-	}
-
-	private int createTexture(int w, int h, IntBuffer argb) {
-		gl.glGenTextures(1, id, 0);
-		int texture = id[0];
-		gl.glActiveTexture(GL.GL_TEXTURE0);
-		gl.glBindTexture(GL.GL_TEXTURE_2D, texture);
-		gl.glBindBuffer(GL2ES3.GL_PIXEL_UNPACK_BUFFER, 0);
-		gl.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4);
-		gl.glPixelStorei(GL2ES2.GL_UNPACK_ROW_LENGTH, 0);
-		gl.glPixelStorei(GL2ES2.GL_UNPACK_SKIP_ROWS, 0);
-		gl.glPixelStorei(GL2ES2.GL_UNPACK_SKIP_PIXELS, 0);
+	private int createTexture(int w, int h, int[] argb) {
+		int texture = glGenTextures();
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, texture);
+		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+		glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+		glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+		glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
 		if (argb == null) {
-			gl.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, w, h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, null);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, (ByteBuffer) null);
 		} else {
-			gl.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, w, h, 0, GL.GL_BGRA, GL2GL3.GL_UNSIGNED_INT_8_8_8_8_REV, argb);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, argb);
 		}
 		if (argb != null) {
 			// As P2D does for images
-			gl.glGenerateMipmap(GL.GL_TEXTURE_2D);
+			glGenerateMipmap(GL_TEXTURE_2D);
 			if (maxAnisotropy > 1) {
-				gl.glTexParameterf(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAX_ANISOTROPY_EXT, maxAnisotropy);
+				glTexParameterf(GL_TEXTURE_2D, EXTTextureFilterAnisotropic.GL_TEXTURE_MAX_ANISOTROPY_EXT, maxAnisotropy);
 			}
 		}
-		gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, argb == null ? GL.GL_LINEAR : GL.GL_LINEAR_MIPMAP_LINEAR);
-		gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, argb == null ? GL_LINEAR : GL_LINEAR_MIPMAP_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 		return texture;
 	}
 
@@ -409,9 +389,9 @@ class ShaderRunner {
 		if (cached != null) {
 			int old = cached.texture.id;
 			owned.removeIf(o -> o.texture == old);
-			deleteTexture(old);
+			glDeleteTextures(old);
 		}
-		Texture texture = new Texture(createTexture(image.pixelWidth, image.pixelHeight, Buffers.newDirectIntBuffer(PGraphicsSkia.argb(image))),
+		Texture texture = new Texture(createTexture(image.pixelWidth, image.pixelHeight, PGraphicsSkia.argb(image)),
 				image.pixelWidth, image.pixelHeight, false, false);
 		imageTextures.put(image, new CachedTexture(source, texture));
 		owned.add(new Owned(new WeakReference<>(image), texture.id, 0));
@@ -423,8 +403,8 @@ class ShaderRunner {
 	private Texture fromSkia(Image image) {
 		int w = image.getWidth(), h = image.getHeight();
 		int texture = createTexture(w, h, null);
-		gl.glBindFramebuffer(GL.GL_FRAMEBUFFER, framebuffer);
-		gl.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, texture, 0);
+		glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
 		context.resetGLAll();
 		if (unpremultiply == null) {
 			unpremultiply = RuntimeEffect.makeForShader("uniform shader image; half4 main(float2 p) { return unpremul(image.eval(p)); }");
