@@ -1,3 +1,5 @@
-# JitPack builds with Java 8 unless told otherwise
 jdk:
   - openjdk17
+# Uses JitPack's own Maven, as the Maven wrapper it generates has a broken download URL
+install:
+  - mvn -B clean install -DskipTests
