@@ -6,8 +6,7 @@ import static com.github.micycle1.skia.Skia.skia;
 
 import java.io.File;
 
-import com.jogamp.newt.opengl.GLWindow;
-import com.jogamp.opengl.GL;
+import org.lwjgl.opengl.GL11C;
 
 import processing.core.PApplet;
 import processing.core.PGraphics;
@@ -53,9 +52,11 @@ public class RuntimeCheck extends PApplet {
 
 	@Override
 	public void setup() {
-		GL gl = ((GLWindow) surface.getNative()).getContext().getGL();
-		System.out.println(System.getProperty("os.name") + " " + System.getProperty("os.arch") + ", OpenGL "
-				+ gl.glGetString(GL.GL_VERSION) + ", " + gl.glGetString(GL.GL_RENDERER));
+		System.out.println(System.getProperty("os.name") + " " + System.getProperty("os.arch") + ", "
+				+ surface.getClass().getSimpleName() + ", OpenGL " + GL11C.glGetString(GL11C.GL_VERSION) + ", "
+				+ GL11C.glGetString(GL11C.GL_RENDERER));
+		boolean jogl = platform == MACOS || "jogl".equals(System.getProperty("skia.window"));
+		check("opened in a " + (jogl ? "JOGL" : "GLFW") + " window", surface instanceof PSurfaceGLFW != jogl);
 		check("renderer is Skia", g instanceof PGraphicsSkia);
 		File file = new File(out, "runtime.glsl");
 		saveStrings(file, new String[] { "#define PROCESSING_COLOR_SHADER",

@@ -34,6 +34,8 @@ Import it by typing the line above: *Sketch → Import Library* adds a plain `im
 
 It supports the same drawing functions as the default renderer, and `createGraphics(w, h, SKIA)`. `g.getNative()` returns the Skija [`Canvas`](https://github.com/HumbleUI/Skija/), with the sketch's transformation applied, for everything else. Call it again each frame and after changing the transformation.
 
+On Windows and Linux, sketches open in a [GLFW](https://www.glfw.org/) window, which takes much less time than P2D's. `surface.getNative()` returns its handle as a `Long`, and `displayWidth` and `displayHeight` are in pixels, whatever the display's scale. macOS uses the same window as P2D, as do the others if GLFW can't start or Java is started with `-Dskia.window=jogl`.
+
 GLSL shaders work as in P2D, with `loadShader()`, `filter(shader)`, and `shader()` for fills and images. They need a window, and these are different:
 * Strokes and text are drawn without the shader.
 * A vertex shader only gets the corners of a rectangle around each shape, so it can't be used to move vertices.

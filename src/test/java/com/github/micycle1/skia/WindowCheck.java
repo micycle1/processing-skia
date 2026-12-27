@@ -2,17 +2,10 @@ package com.github.micycle1.skia;
 
 import static com.github.micycle1.skia.Skia.SKIA;
 
-import java.awt.Rectangle;
-import java.awt.Robot;
 import java.awt.image.BufferedImage;
 import java.io.File;
 
 import javax.imageio.ImageIO;
-
-import com.jogamp.newt.event.InputEvent;
-import com.jogamp.newt.event.KeyEvent;
-import com.jogamp.newt.event.MouseEvent;
-import com.jogamp.newt.opengl.GLWindow;
 
 import processing.core.PApplet;
 import processing.core.PGraphics;
@@ -54,6 +47,7 @@ public class WindowCheck extends PApplet {
 
 	@Override
 	public void setup() {
+		new TestWindow(surface).avoidMouse();
 		check("renderer is Skia", g instanceof PGraphicsSkia);
 		surface.setResizable(true);
 		surface.setAlwaysOnTop(true);
@@ -74,7 +68,6 @@ public class WindowCheck extends PApplet {
 
 	@Override
 	public void draw() {
-		GLWindow w = (GLWindow) surface.getNative();
 		if (frameCount <= 30) {
 			// No background(): these must accumulate
 			noStroke();
@@ -88,18 +81,17 @@ public class WindowCheck extends PApplet {
 		if (frameCount == 40) {
 			loadPixels();
 			check("trail kept from frame 1", pixels[30 * density * pixelWidth + 35 * density] == color(200, 0, 0));
-			long t = System.currentTimeMillis();
-			int s = density;
-			post(w, new MouseEvent(MouseEvent.EVENT_MOUSE_PRESSED, w, t, 0, 123 * s, 77 * s, (short) 1, MouseEvent.BUTTON1,
-					new float[3], 1));
-			post(w, new MouseEvent(MouseEvent.EVENT_MOUSE_WHEEL_MOVED, w, t, 0, 123 * s, 77 * s, (short) 0, (short) 0,
-					new float[] { 0, 1, 0 }, 1));
-			post(w, KeyEvent.create(KeyEvent.EVENT_KEY_PRESSED, w, t, InputEvent.AUTOREPEAT_MASK & 0, KeyEvent.VK_A,
-					KeyEvent.VK_A, 'a'));
+			TestWindow w = new TestWindow(surface);
+			w.press(123 * density, 77 * density);
+			w.wheelUp(123 * density, 77 * density);
+			w.pressA();
+		}
+		if (frameCount == 80) {
+			surface.setLocation(30, 60); // where there is room to be larger
 		}
 		if (frameCount == 60) {
 			check("mouse press at 123,77", presses == 1 && mouseAtX == 123 && mouseAtY == 77);
-			check("wheel", wheel == -1);
+			check("wheel: " + wheel, wheel == -1);
 			check("key", keys == 1);
 			compareScreen("scene");
 			surface.setSize(620, 460);
@@ -181,10 +173,6 @@ public class WindowCheck extends PApplet {
 		blendMode(BLEND);
 	}
 
-	private static void post(GLWindow w, com.jogamp.newt.event.NEWTEvent e) {
-		w.enqueueEvent(false, e);
-	}
-
 	@Override
 	public void mousePressed() {
 		presses++;
@@ -218,17 +206,12 @@ public class WindowCheck extends PApplet {
 	/** Compares what the user sees with what Skia drew. */
 	private void compareScreenOffThread(String name) {
 		try {
-			GLWindow w = (GLWindow) surface.getNative();
-			com.jogamp.nativewindow.util.Point p = w.getLocationOnScreen(null);
-			double s = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().getDefaultScreenDevice()
-					.getDefaultConfiguration().getDefaultTransform().getScaleX();
-			int pw = w.getSurfaceWidth(), ph = w.getSurfaceHeight();
-			Rectangle r = new Rectangle((int) Math.round(p.getX() / s), (int) Math.round(p.getY() / s),
-					(int) Math.ceil(pw / s), (int) Math.ceil(ph / s));
-			java.util.List<java.awt.Image> v = new Robot().createMultiResolutionScreenCapture(r).getResolutionVariants();
-			java.awt.Image best = v.get(v.size() - 1);
-			BufferedImage shot = new BufferedImage(pw, ph, BufferedImage.TYPE_INT_RGB);
-			shot.getGraphics().drawImage(best, 0, 0, null);
+			BufferedImage shot = new TestWindow(surface).screenshot();
+			if (shot == null) {
+				check(name + ": not covered by another window", false);
+				return;
+			}
+			int pw = shot.getWidth(), ph = shot.getHeight();
 			ImageIO.write(shot, "png", new File(out, name + "-screen.png"));
 			int bad = 0, n = 0;
 			for (int y = 4; y < ph - 4; y += 3) {
@@ -242,7 +225,7 @@ public class WindowCheck extends PApplet {
 					}
 				}
 			}
-			check(name + ": screen matches buffer (" + bad + "/" + n + " differ, scale " + s + ")", bad < n * 0.03);
+			check(name + ": screen matches buffer (" + bad + "/" + n + " differ)", bad < n * 0.03);
 		} catch (Exception e) {
 			e.printStackTrace();
 			check(name, false);

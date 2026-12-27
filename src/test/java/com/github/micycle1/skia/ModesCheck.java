@@ -2,15 +2,10 @@ package com.github.micycle1.skia;
 
 import static com.github.micycle1.skia.Skia.SKIA;
 
-import java.awt.GraphicsEnvironment;
-import java.awt.Rectangle;
-import java.awt.Robot;
 import java.awt.image.BufferedImage;
 import java.io.File;
 
 import javax.imageio.ImageIO;
-
-import com.jogamp.newt.opengl.GLWindow;
 
 import processing.core.PApplet;
 import processing.core.PGraphics;
@@ -46,7 +41,7 @@ public class ModesCheck extends PApplet {
 			for (int i = 0; i < 2; i++) {
 				ModesCheck sketch = new ModesCheck();
 				sketch.id = i;
-				PApplet.runSketch(new String[] { "--location=" + (100 + 420 * i) + ",150", name }, sketch);
+				PApplet.runSketch(new String[] { "--location=" + (100 + 900 * i) + ",150", name }, sketch);
 			}
 		} else {
 			PApplet.main(name);
@@ -97,14 +92,15 @@ public class ModesCheck extends PApplet {
 
 	private void screenshot() {
 		try {
-			// Only this window, not the rest of the desktop
-			GLWindow w = (GLWindow) surface.getNative();
-			com.jogamp.nativewindow.util.Point p = w.getLocationOnScreen(null);
-			double s = GraphicsEnvironment.getLocalGraphicsEnvironment().getDefaultScreenDevice().getDefaultConfiguration()
-					.getDefaultTransform().getScaleX();
-			BufferedImage shot = new Robot().createScreenCapture(new Rectangle((int) (p.getX() / s), (int) (p.getY() / s),
-					(int) (w.getSurfaceWidth() / s), (int) (w.getSurfaceHeight() / s)));
-			ImageIO.write(shot, "png", new File(out, mode + id + ".png"));
+			TestWindow w = new TestWindow(surface);
+			BufferedImage shot = w.screenshot();
+			if (shot == null) {
+				System.out.println("FAIL  " + mode + " " + id + " is covered by another window: " + w.bounds());
+			} else if ((shot.getRGB(shot.getWidth() / 2, 10) & 0xFFFFFF) != (mode.equals("present") ? 0x204060 : color(id == 0 ? 250 : 200) & 0xFFFFFF)) {
+				System.out.println("FAIL  " + mode + " " + id + " isn't what is on the screen"); // so don't keep the picture
+			} else {
+				ImageIO.write(shot, "png", new File(out, mode + id + ".png"));
+			}
 		} catch (Exception e) {
 			e.printStackTrace();
 		}

@@ -2,7 +2,7 @@ package com.github.micycle1.skia;
 
 import java.util.Random;
 
-import com.jogamp.opengl.GLContext;
+import org.lwjgl.opengl.GL11C;
 
 import io.github.humbleui.skija.Canvas;
 import io.github.humbleui.skija.Paint;
@@ -26,19 +26,24 @@ public class Benchmark extends PApplet {
 	public static class Direct extends PGraphicsSkia {
 		@Override
 		public PSurface createSurface() {
-			return surface = new PSurfaceSkia(this) {
-				private int w, h;
-
+			return surface = new PSurfaceGLFW(this) {
 				@Override
-				protected Surface acquireTarget(int width, int height) {
-					if (target == null || w != width || h != height) {
-						wrapFramebuffer(0, w = width, h = height, 0);
-					}
-					return target;
-				}
+				GpuTarget createGpu() {
+					return new GpuTarget() {
+						private int w, h;
 
-				@Override
-				protected void present() {
+						@Override
+						protected Surface acquire(int width, int height) {
+							if (target == null || w != width || h != height) {
+								wrapFramebuffer(0, w = width, h = height, 0);
+							}
+							return target;
+						}
+
+						@Override
+						protected void present(Border border, int offscreen) {
+						}
+					};
 				}
 			};
 		}
@@ -50,23 +55,28 @@ public class Benchmark extends PApplet {
 
 		@Override
 		public PSurface createSurface() {
-			return surface = new PSurfaceSkia(this) {
+			return surface = new PSurfaceGLFW(this) {
 				@Override
-				protected void flush() {
-					long t0 = System.nanoTime();
-					super.flush();
-					long t1 = System.nanoTime();
-					GLContext.getCurrentGL().glFinish();
-					submit.add(t1 - t0);
-					gpu.add(System.nanoTime() - t1);
-				}
+				GpuTarget createGpu() {
+					return new GpuTarget() {
+						@Override
+						protected void flush() {
+							long t0 = System.nanoTime();
+							super.flush();
+							long t1 = System.nanoTime();
+							GL11C.glFinish();
+							submit.add(t1 - t0);
+							gpu.add(System.nanoTime() - t1);
+						}
 
-				@Override
-				protected void present() {
-					long t0 = System.nanoTime();
-					super.present();
-					GLContext.getCurrentGL().glFinish();
-					copy.add(System.nanoTime() - t0);
+						@Override
+						protected void present(Border border, int offscreen) {
+							long t0 = System.nanoTime();
+							super.present(border, offscreen);
+							GL11C.glFinish();
+							copy.add(System.nanoTime() - t0);
+						}
+					};
 				}
 			};
 		}

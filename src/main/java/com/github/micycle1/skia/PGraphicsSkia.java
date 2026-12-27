@@ -11,7 +11,7 @@ import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.function.BiConsumer;
 
-import com.jogamp.opengl.GL;
+import org.lwjgl.opengl.GL12C;
 
 import io.github.humbleui.skija.Bitmap;
 import io.github.humbleui.skija.BlendMode;
@@ -167,7 +167,7 @@ public class PGraphicsSkia extends PGraphics {
 
 	@Override
 	public PSurface createSurface() {
-		return surface = new PSurfaceSkia(this);
+		return surface = PSurfaceGLFW.isUsable() ? new PSurfaceGLFW(this) : new PSurfaceSkia(this);
 	}
 
 	@Override
@@ -209,10 +209,11 @@ public class PGraphicsSkia extends PGraphics {
 	}
 
 	private Surface acquireSurface() {
-		if (primaryGraphics && surface instanceof PSurfaceSkia) {
+		if (primaryGraphics && surface instanceof SkiaWindow) {
 			ownsSurface = false;
-			gpuContext = ((PSurfaceSkia) surface).getContext();
-			return ((PSurfaceSkia) surface).acquireTarget(pixelWidth, pixelHeight);
+			GpuTarget gpu = ((SkiaWindow) surface).gpu();
+			gpuContext = gpu.context();
+			return gpu.acquire(pixelWidth, pixelHeight);
 		}
 		if (skSurface != null && skSurface.getWidth() == pixelWidth && skSurface.getHeight() == pixelHeight) {
 			return skSurface;
@@ -222,13 +223,19 @@ public class PGraphicsSkia extends PGraphics {
 		}
 		ownsSurface = true;
 		ImageInfo info = new ImageInfo(pixelWidth, pixelHeight, ColorType.RGBA_8888, ColorAlphaType.PREMUL, ColorSpace.getSRGB());
-		PSurface main = parent == null ? null : parent.getSurface();
-		if (main instanceof PSurfaceSkia && ((PSurfaceSkia) main).isRenderThread()) {
-			gpuContext = ((PSurfaceSkia) main).getContext();
-			return ((PSurfaceSkia) main).makeOffscreen(this, info);
+		GpuTarget gpu = windowGpu();
+		if (gpu != null && gpu.isRenderThread()) {
+			gpuContext = gpu.context();
+			return gpu.makeOffscreen(this, info);
 		}
 		gpuContext = null;
 		return Surface.makeRaster(info);
+	}
+
+	/** What the sketch's window draws with, or null if that isn't Skia. */
+	private GpuTarget windowGpu() {
+		PSurface main = parent == null ? null : parent.getSurface();
+		return main instanceof SkiaWindow ? ((SkiaWindow) main).gpu() : null;
 	}
 
 	@Override
@@ -1257,15 +1264,14 @@ public class PGraphicsSkia extends PGraphics {
 
 	@Override
 	public PShader loadShader(String fragFilename, String vertFilename) {
-		PSurface main = parent.getSurface();
-		if (!(main instanceof PSurfaceSkia)) {
+		if (!(parent.getSurface() instanceof SkiaWindow)) {
 			showWarning("Shaders need a window opened with size(w, h, SKIA)");
 			return null;
 		}
 		if (vertFilename != null) {
 			showWarning("With SKIA, a vertex shader only gets the corners of a rectangle around each shape. Use P2D to move vertices.");
 		}
-		return PShaderSkia.load(parent, ((PSurfaceSkia) main).getPGL(), fragFilename, vertFilename);
+		return PShaderSkia.load(parent, fragFilename, vertFilename);
 	}
 
 	/** Uses a shader for fills and images from now on. Strokes and text aren't affected. */
@@ -1340,9 +1346,8 @@ public class PGraphicsSkia extends PGraphics {
 	}
 
 	private boolean canRunShaders() {
-		PSurface main = parent == null ? null : parent.getSurface();
-		if (gpuContext != null && main instanceof PSurfaceSkia && ((PSurfaceSkia) main).isRenderThread()
-				&& ((PSurfaceSkia) main).getContext() == gpuContext) {
+		GpuTarget gpu = windowGpu();
+		if (gpuContext != null && gpu != null && gpu.isRenderThread() && gpu.context() == gpuContext) {
 			return true;
 		}
 		showWarning("Shaders only work while drawing in, or to a PGraphics created in, setup() or draw() of a SKIA sketch");
@@ -1359,7 +1364,7 @@ public class PGraphicsSkia extends PGraphics {
 	}
 
 	private ShaderRunner shaderRunner() {
-		return ((PSurfaceSkia) parent.getSurface()).getShaderRunner();
+		return windowGpu().shaderRunner();
 	}
 
 	/** Describes how to run the current shader for something about to be drawn. */
@@ -1371,7 +1376,7 @@ public class PGraphicsSkia extends PGraphics {
 	}
 
 	private int glWrap() {
-		return textureWrap == REPEAT ? GL.GL_REPEAT : GL.GL_CLAMP_TO_EDGE;
+		return textureWrap == REPEAT ? GL12C.GL_REPEAT : GL12C.GL_CLAMP_TO_EDGE;
 	}
 
 	/** The canvas as the last frame left it, which is kept from now on. */
