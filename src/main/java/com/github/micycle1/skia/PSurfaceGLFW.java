@@ -325,6 +325,11 @@ public class PSurfaceGLFW extends PSurfaceNone implements SkiaWindow {
 				} else { // leave full screen, or this would change the monitor's resolution
 					glfwSetWindowMonitor(window, NULL, screen.x, screen.y, w * density, h * density, GLFW_DONT_CARE);
 				}
+				// If the system limits the size to what the window already had, GLFW doesn't say so
+				int[] size = size();
+				if (size[0] != w * density || size[1] != h * density) {
+					inbox.add(() -> resized(size[0], size[1]));
+				}
 			});
 		}
 	}
@@ -558,6 +563,12 @@ public class PSurfaceGLFW extends PSurfaceNone implements SkiaWindow {
 			moved = true;
 		}
 		if (buttonsDown.isEmpty()) {
+			// GLFW also follows the mouse outside the window while a button that Processing has no
+			// name for is held. As in P2D, only drags give positions out there.
+			int[] size = size();
+			if (mouseX < 0 || mouseY < 0 || mouseX >= size[0] || mouseY >= size[1]) {
+				return;
+			}
 			postMouse(MouseEvent.MOVE, 0, 0, modifiersDown());
 		} else {
 			postMouse(MouseEvent.DRAG, buttonsDown.get(buttonsDown.size() - 1), 0, modifiersDown());

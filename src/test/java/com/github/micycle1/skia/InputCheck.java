@@ -96,6 +96,19 @@ public class InputCheck extends PApplet {
 			w.drag(150, 120);
 			w.release(150, 120);
 		}, "mouse MOVE 100,100 0 0", "mouse PRESS 100,100 37 1", "mouse DRAG 150,120 37 0", "mouse RELEASE 150,120 37 1");
+		failures += expect("drag out of the window", () -> {
+			w.press(100, 100);
+			w.drag(-50, -40);
+			w.drag(450, 350);
+			w.release(450, 350);
+		}, "mouse MOVE 100,100 0 0", "mouse PRESS 100,100 37 1", "mouse DRAG -50,-40 37 0", "mouse DRAG 450,350 37 0",
+				"mouse RELEASE 450,350 37 1");
+		failures += expect("move out of the window", () -> {
+			w.move(399, 299);
+			w.move(-20, 150);
+			w.move(400, 150);
+			w.move(150, 300);
+		}, "mouse MOVE 399,299 0 0");
 		failures += expect("drag after another button", () -> {
 			w.press(100, 100);
 			w.rightClick();

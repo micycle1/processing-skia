@@ -127,12 +127,21 @@ final class TestWindow {
 		}
 	}
 
+	/** Moves the mouse with no button down. The position may be outside the window, as for the next two. */
+	void move(int x, int y) {
+		send(MOUSE_MOVE, 0, position(x, y));
+	}
+
 	void drag(int x, int y) {
-		send(MOUSE_MOVE, 1, y << 16 | x);
+		send(MOUSE_MOVE, 1, position(x, y));
 	}
 
 	void release(int x, int y) {
-		send(LEFT_UP, 0, y << 16 | x);
+		send(LEFT_UP, 0, position(x, y));
+	}
+
+	private static long position(int x, int y) {
+		return (y & 0xFFFFL) << 16 | x & 0xFFFF;
 	}
 
 	/** Presses and releases the right button, wherever the mouse is. */
