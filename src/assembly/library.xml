@@ -24,6 +24,14 @@
 		<fileSet>
 			<directory>examples</directory>
 		</fileSet>
+		<fileSet>
+			<directory>src/main/java</directory>
+			<outputDirectory>src</outputDirectory>
+		</fileSet>
+		<fileSet>
+			<directory>${project.build.directory}/reports/apidocs</directory>
+			<outputDirectory>reference</outputDirectory>
+		</fileSet>
 	</fileSets>
 	<dependencySets>
 		<dependencySet>

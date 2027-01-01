@@ -1,0 +1,66 @@
+name: Build or release Processing library
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, such as 1.0 or 1.0.1. Leave empty to only build and test.
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency: skia-release
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: maven
+
+      - name: Set release version
+        if: inputs.version != ''
+        run: |
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2}))?$ ]]; then
+            echo "::error::Use major.minor or major.minor.patch with each number between 0 and 999."
+            exit 1
+          fi
+          # Processing compares integer versions, e.g. 1.2.3 becomes 1002003.
+          number=$((BASH_REMATCH[1] * 1000000 + BASH_REMATCH[2] * 1000 + ${BASH_REMATCH[4]:-0}))
+          if git show-ref --verify --quiet "refs/tags/v$VERSION"; then
+            echo "::error::Tag v$VERSION already exists."
+            exit 1
+          fi
+          sed -i "s/^version = .*/version = $number/; s/^prettyVersion = .*/prettyVersion = $VERSION/" library.properties
+          sed -i "0,/<version>/{s|<version>.*</version>|<version>$VERSION</version>|;}" pom.xml
+
+      - name: Install test fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-liberation fonts-noto-cjk
+
+      - name: Build and test
+        run: mvn -B verify
+
+      - name: Create GitHub release
+        if: inputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp library.properties target/skia.txt
+          gh release create "v$VERSION" target/skia.zip target/skia.txt \
+            --target "$GITHUB_SHA" --title "Skia $VERSION" --generate-notes --latest

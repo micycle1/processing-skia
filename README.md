@@ -1,63 +1,35 @@
-[![](https://jitpack.io/v/micycle1/processing-skia.svg)](https://jitpack.io/#micycle1/processing-skia)
-
 # processing-skia
 
-**Skia** is an open source 2D graphics library which provides common APIs that work across a variety of hardware and software platforms.
+[![JitPack](https://jitpack.io/v/micycle1/processing-skia.svg)](https://jitpack.io/#micycle1/processing-skia)
 
-**Skija** provides high-quality Java bindings for Skia.
+**SKIA is a drop-in alternative to JAVA2D, FX2D and P2D for most 2D sketches in Processing 4.** It draws with [Skia](https://skia.org/) via [Skija](https://github.com/HumbleUI/Skija/).
 
-**processing-skia** is a 2D renderer for Processing that draws with Skia, using Skija's [bindings](https://github.com/HumbleUI/Skija/blob/master/docs/Getting%20Started.md).
+## Switch an existing sketch
 
-## Requirements
-* Processing 4
-* Windows, macOS or Linux (so far tested only on Windows)
+[Download skia.zip](https://github.com/micycle1/processing-skia/releases/latest/download/skia.zip), unzip it into your sketchbook’s `libraries` folder, and restart Processing. To build from source, run `mvn package` to create `target/skia.zip`.
 
-## Installation
-Unzip `skia.zip` into the `libraries` folder of your sketchbook and restart Processing. To build it from source, run `mvn package`, which creates `target/skia.zip`.
-
-## Usage
+Add the import below and pass `SKIA` as the third argument to `size()`. Standard Processing drawing calls stay the same.
 
 ```java
 import static com.github.micycle1.skia.Skia.*;
 
 void setup() {
-  size(800, 800, SKIA);
+  size(800, 600, SKIA);  // was size(800, 600, P2D);
 }
 
 void draw() {
   background(255);
-  ellipse(mouseX, mouseY, 50, 50);
+  circle(mouseX, mouseY, 50);
 }
 ```
 
-Import it by typing the line above: *Sketch → Import Library* adds a plain `import com.github.micycle1.skia.*;`, with which the renderer is called `Skia.SKIA`.
+- For fullscreen or offscreen drawing, use `fullScreen(SKIA)` or `createGraphics(w, h, SKIA)`.
+- With the import from **Sketch → Import Library**, use `Skia.SKIA` instead of `SKIA`.
+- Renderer-specific code may need changes. SKIA doesn’t support 3D, `texture()` or point, line and light shaders. See [P2D shaders](#p2d-shaders).
 
-It supports the same drawing functions as the default renderer, and `createGraphics(w, h, SKIA)`. `g.getNative()` returns the Skija [`Canvas`](https://github.com/HumbleUI/Skija/), with the sketch's transformation applied, for everything else. Call it again each frame and after changing the transformation.
+## Skia extras
 
-On Windows and Linux, sketches open in a [GLFW](https://www.glfw.org/) window, which takes much less time than P2D's. `surface.getNative()` returns its handle as a `Long`, and `displayWidth` and `displayHeight` are in pixels, whatever the display's scale. macOS uses the same window as P2D, as do the others if GLFW can't start or Java is started with `-Dskia.window=jogl`.
-
-GLSL shaders work as in P2D, with `loadShader()`, `filter(shader)`, and `shader()` for fills and images. They need a window, and these are different:
-* Strokes and text are drawn without the shader.
-* A vertex shader only gets the corners of a rectangle around each shape, so it can't be used to move vertices.
-* `vertTexCoord` goes from 0 to 1 across the shape.
-* `resolution` is always in pixels, like `gl_FragCoord`, whatever the `pixelDensity()`.
-
-A shader is run once for every shape if it uses `vertTexCoord` or an image, or if its uniforms or the fill change in between. Otherwise shapes share the result. See the *skiaShaders* example.
-
-Not supported: 3D, `texture()`, and shaders for points, lines and lights.
-
-As with the default renderer, strokes are offset by half a pixel so that thin lines are crisp. `hint(ENABLE_STROKE_PURE)` turns that off.
-
-### Extras
-Skia can do more than Processing has functions for. `skia(g)` gives access to these, for the sketch or for a `PGraphics` made with `SKIA`:
-
-| | |
-|---|---|
-| `fill(gradient)`, `stroke(gradient)` | Use a `linearGradient(x1, y1, x2, y2, colors...)`, `radialGradient(x, y, radius, colors...)` or `sweepGradient(x, y, colors...)` |
-| `strokeDash(dash, gap, ...)`, `strokeDashOffset(offset)`, `noStrokeDash()` | Dashed strokes |
-| `blur(radius)`, `dropShadow(x, y, radius, color)`, `noEffect()` | Blur, or give a shadow or glow to, whatever is drawn next |
-| `clip(shape)`, `clip(shape, x, y)` | Draw only inside a `PShape`, until `noClip()` |
-| `beginLayer()`, `beginLayer(alpha)`, `endLayer()` | Draw several things as if they were one image, with the blend mode, blur or shadow set beforehand |
+With the static import above, use `skia(g)` for the sketch or `skia(pg)` for an offscreen SKIA buffer. See [skiaExtras](examples/skiaExtras/skiaExtras.pde).
 
 ```java
 skia(g).fill(linearGradient(0, 0, width, 0, #FF5F6D, #FFC371));
@@ -65,4 +37,32 @@ skia(g).dropShadow(5, 5, 20, color(0, 100));
 circle(200, 200, 100);
 ```
 
-`pushStyle()` and `popStyle()` include gradients, dashes, blur and shadows. Pixel functions such as `get()` and `filter()` cannot be used within a layer. See the *skiaExtras* example.
+| Effect | API |
+|---|---|
+| Gradient fill or stroke | Pass `linearGradient(x1, y1, x2, y2, colors...)`, `radialGradient(x, y, radius, colors...)` or `sweepGradient(x, y, colors...)` to `fill()` or `stroke()` |
+| Dashed strokes | `strokeDash(dash, gap, ...)`, `strokeDashOffset(offset)`, `noStrokeDash()` |
+| Blur and shadows | `blur(radius)`, `dropShadow(x, y, radius, color)`, `noEffect()` |
+| Clip to a PShape | `clip(shape)` or `clip(shape, x, y)`, then `noClip()` to reset |
+| Apply a blend mode or effect to a group | Set it before `beginLayer()` or `beginLayer(alpha)`, draw the group, then call `endLayer()` |
+
+`pushStyle()` and `popStyle()` preserve gradients, dashes, blur and shadows. Pixel operations such as `get()` and `filter()` are unavailable inside a layer.
+
+For direct Skija access, `(Canvas) g.getNative()` returns the canvas with the current transformation applied. Call it each frame and after changing the transformation. See [skiaRenderer](examples/skiaRenderer/skiaRenderer.pde).
+
+## P2D shaders
+
+Use `loadShader()`, `filter(shader)` and `shader()` in a SKIA window. See [skiaShaders](examples/skiaShaders/skiaShaders.pde).
+
+- `shader()` affects fills and images. Strokes and text keep their usual appearance.
+- Vertex shaders receive only the corners of each shape’s bounding rectangle, so they can’t move individual vertices.
+- `vertTexCoord` runs from 0 to 1 across each shape. `resolution` is in physical pixels, like `gl_FragCoord`, regardless of `pixelDensity()`.
+
+Shapes share a shader result unless the shader uses `vertTexCoord` or an image, or the uniforms or fill change between shapes.
+
+## Window and pixel behaviour
+
+On Windows and Linux, SKIA uses [GLFW](https://www.glfw.org/) for faster startup. GLFW windows require OpenGL 3.3 or later. `surface.getNative()` returns the GLFW handle as a `Long`. `displayWidth` and `displayHeight` are in physical pixels.
+
+macOS uses JOGL, as P2D does. SKIA also uses JOGL if GLFW fails to initialise. If window creation fails, start Java with `-Dskia.window=jogl` to force JOGL.
+
+Like JAVA2D, SKIA offsets strokes by half a pixel to keep thin lines crisp. Use `hint(ENABLE_STROKE_PURE)` to disable this.
