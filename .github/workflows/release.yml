@@ -41,8 +41,8 @@ jobs:
           fi
           # Processing compares integer versions, e.g. 1.2.3 becomes 1002003.
           number=$((BASH_REMATCH[1] * 1000000 + BASH_REMATCH[2] * 1000 + ${BASH_REMATCH[4]:-0}))
-          if git show-ref --verify --quiet "refs/tags/v$VERSION"; then
-            echo "::error::Tag v$VERSION already exists."
+          if git show-ref --verify --quiet "refs/tags/$VERSION"; then
+            echo "::error::Tag $VERSION already exists."
             exit 1
           fi
           sed -i "s/^version = .*/version = $number/; s/^prettyVersion = .*/prettyVersion = $VERSION/" library.properties
@@ -62,5 +62,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp library.properties target/skia.txt
-          gh release create "v$VERSION" target/skia.zip target/skia.txt \
-            --target "$GITHUB_SHA" --title "Skia $VERSION" --generate-notes --latest
+          gh release create "$VERSION" target/skia.zip target/skia.txt \
+            --target "$GITHUB_SHA" --title "processing-skia $VERSION" --generate-notes --latest
